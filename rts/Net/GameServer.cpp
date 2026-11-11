@@ -70,6 +70,10 @@ CONFIG(int, AutohostPort).defaultValue(0).description("Which port should the eng
 CONFIG(int, ServerSleepTime).defaultValue(5).description("Number of milliseconds to sleep per tick for the server thread. Lower values have marginally higher CPU load, while high values can introduce additional latency.");
 CONFIG(int, SpeedControl).defaultValue(1).minimumValue(1).maximumValue(2)
 	.description("Sets how server adjusts speed according to player's load (CPU), 1: use average, 2: use highest");
+CONFIG(bool, ServerLagProtection).defaultValue(true).headlessValue(false)
+	.description("Whether the server lowers the game speed below the wanted speed to keep the clients' CPU load at a comfortable level. Headless runs have nobody to keep a framerate for, so they run the simulation flat out.");
+CONFIG(float, DemoStartDelay).defaultValue(-1.0f).headlessValue(0.0f)
+	.description("Seconds of countdown before a demo starts playing; negative values use the delay of the recorded game.");
 CONFIG(bool, AllowSpectatorJoin).defaultValue(true).dedicatedValue(false).description("allow any unauthenticated clients to join as spectator with any name, name will be prefixed with ~");
 CONFIG(bool, WhiteListAdditionalPlayers).defaultValue(true);
 CONFIG(bool, ServerRecordDemos).defaultValue(false).dedicatedValue(true);
@@ -159,6 +163,8 @@ void CGameServer::Initialize()
 {
 	// configs
 	curSpeedCtrl = configHandler->GetInt("SpeedControl");
+	lagProtection = configHandler->GetBool("ServerLagProtection");
+	demoStartDelay = configHandler->GetFloat("DemoStartDelay");
 	allowSpecJoin = configHandler->GetBool("AllowSpectatorJoin") || myGameSetup->onlyLocal; ///!!! mantis #4418
 	whiteListAdditionalPlayers = configHandler->GetBool("WhiteListAdditionalPlayers");
 	logInfoMessages = configHandler->GetBool("ServerLogInfoMessages");
@@ -926,7 +932,7 @@ void CGameServer::LagProtection()
 	}
 
 	// adjust game speed
-	if (refCpuUsage > 0.0f && !isPaused) {
+	if (lagProtection && refCpuUsage > 0.0f && !isPaused) {
 		//userSpeedFactor holds the wanted speed adjusted manually by user ( normally 1)
 		//internalSpeed holds the current speed the sim is running
 		//refCpuUsage holds the highest cpu if curSpeedCtrl == 0 or median if curSpeedCtrl == 1
@@ -2210,7 +2216,9 @@ void CGameServer::CheckForGameStart(bool forced)
 	}
 
 	// msecs to wait until the game starts after all players are ready
-	const spring_time gameStartDelay = spring_secs(myGameSetup->gameStartDelay);
+	const spring_time gameStartDelay = (demoReader != nullptr && demoStartDelay >= 0.0f)?
+		spring_msecs(static_cast<std::int64_t>(demoStartDelay * 1000.0f)):
+		spring_secs(myGameSetup->gameStartDelay);
 
 	if ((allReady && anyReady) || forced) {
 		if (!spring_istime(readyTime)) {

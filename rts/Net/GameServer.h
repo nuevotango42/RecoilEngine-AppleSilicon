@@ -249,6 +249,8 @@ private:
 	float medianCpu = 0.0f;
 	int medianPing = 0;
 	int curSpeedCtrl = 0;
+	bool lagProtection = true;
+	float demoStartDelay = -1.0f;
 	int loopSleepTime = 0;
 
 
