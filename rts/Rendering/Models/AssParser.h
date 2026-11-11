@@ -4,6 +4,7 @@
 #define ASS_PARSER_H
 
 #include <vector>
+#include <deque>
 
 #include "3DModelPiece.hpp"
 #include "IModelParser.h"
@@ -117,7 +118,7 @@ private:
 	unsigned int maxVertices = 0;
 	unsigned int numPoolPieces = 0;
 
-	std::vector<SAssPiece> piecePool;
+	std::deque<SAssPiece> piecePool;
 	spring::mutex poolMutex;
 };
 

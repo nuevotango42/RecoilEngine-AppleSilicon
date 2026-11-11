@@ -72,7 +72,11 @@ CSMFGroundDrawer::CSMFGroundDrawer(CSMFReadMap* rm)
 	drawerMode = (configHandler->GetInt("ROAM") != 0)? SMF_MESHDRAWER_ROAM: SMF_MESHDRAWER_BASIC;
 	groundDetail = configHandler->GetInt("GroundDetail");
 
+#ifdef HEADLESS
+	groundTextures = new CBaseGroundTextures();
+#else
 	groundTextures = new CSMFGroundTextures(smfMap);
+#endif
 	meshDrawer = SwitchMeshDrawer(drawerMode);
 
 	smfRenderStates = { nullptr };
