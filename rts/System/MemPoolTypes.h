@@ -304,6 +304,9 @@ public:
 
 		if (free_page_count == 0) {
 			i = used_page_count++;
+			// Commit only pages actually used, rather than touching the entire
+			// fixed-capacity pool during startup or after a game reload.
+			std::memset(pages[i].data(), 0, PAGE_SIZE());
 		} else {
 			i = indcs[--free_page_count];
 		}
@@ -354,9 +357,6 @@ public:
 
 	void reserve(size_t) {} // no-op
 	void clear() {
-		std::memset(pages.data(), 0, total_size());
-		std::memset(indcs.data(), 0, NUM_PAGES());
-
 		used_page_count = 0;
 		free_page_count = 0;
 		curr_page_index = 0;
@@ -556,4 +556,3 @@ inline void StablePosAllocator<T>::Free(size_t firstElem, size_t numElems, const
 }
 
 #endif
-
