@@ -1747,6 +1747,15 @@ void CGame::SimFrame() {
 	{
 		SCOPED_SPECIAL_TIMER("Sim");
 
+#ifdef HEADLESS
+		// The unsynced heightmap (what unsynced Lua reads) normally catches up
+		// with the terrain a few rectangles per draw frame, so how far it lags
+		// depends on how many draw frames the machine fits in. Without a
+		// picture to keep smooth, bring it up to date before every sim frame:
+		// what a widget reads in GameFrame is then the same on every run.
+		readMap->UpdateDrawAll();
+#endif
+
 		// Lua unit scripts change piece positions and orientations in eventHandler.GameFrame(gs->frameNum);
 		// so we need to save the previous unit state before it happened
 		unitHandler.UpdatePreFrame();

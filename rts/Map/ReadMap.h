@@ -105,6 +105,8 @@ public:
 	void UpdateLOS(const SRectangle& hgtMapRect);
 	void BecomeSpectator();
 	void UpdateDraw(bool firstCall);
+	/// apply every pending unsynced heightmap update now (UpdateDraw does a limited number per call)
+	void UpdateDrawAll();
 
 	virtual ~CReadMap();
 

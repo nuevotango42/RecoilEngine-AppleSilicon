@@ -516,6 +516,15 @@ void CReadMap::UpdateDraw(bool firstCall)
 }
 
 
+void CReadMap::UpdateDrawAll()
+{
+	// rectangles are not split up: nothing has to be spread over draw frames
+	while (!unsyncedHeightMapUpdates.empty()) {
+		UpdateDraw(true);
+	}
+}
+
+
 void CReadMap::UpdateHeightMapSynced(const SRectangle& hgtMapRect)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
