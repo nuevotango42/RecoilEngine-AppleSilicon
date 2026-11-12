@@ -257,5 +257,6 @@ void S3DModelPiece::DrawShatterElements(uint32_t vboIndxStart, uint32_t vboIndxC
 void S3DModelPiece::ReleaseShatterIndices()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	shatterIndices.clear();
+	// clear() alone keeps the allocation, twice the size of the piece's indices
+	std::vector<uint32_t>().swap(shatterIndices);
 }
