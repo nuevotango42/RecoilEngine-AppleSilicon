@@ -80,7 +80,16 @@ protected:
 	inline static bool reportType = false;
 	inline static std::vector<GLsync*> lockList = {};
 public:
+#ifdef __APPLE__
+	// Runtime-configurable ring depth (SPRING_MAC_STREAM_BUFFERING, default 3
+	// as upstream). Deeper rings measured FLAT on zink/KosmicKrisp — mesa's
+	// display-list recording of font/UI draws maps the just-drawn slot, so
+	// extra depth cannot hide those waits; the knob is kept for experiments
+	// on other Apple GPU tiers.
+	static const uint32_t DEFAULT_NUM_BUFFERS;
+#else
 	static constexpr uint32_t DEFAULT_NUM_BUFFERS = 3;
+#endif
 };
 
 template<typename T>

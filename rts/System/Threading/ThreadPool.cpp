@@ -27,6 +27,46 @@
 #include <functional>
 #include <cinttypes>
 
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#include <atomic>
+
+#ifndef UNIT_TEST
+CONFIG(int, MacWorkerQos).defaultValue(1).minimumValue(0).maximumValue(1).description("macOS: sync-pool ThreadPool workers request USER_INITIATED QoS (prefer the performance cluster). Runtime-changeable.");
+#endif
+
+namespace ThreadPool {
+	// sync-pool worker QoS policy: 1 = request USER_INITIATED (prefer the
+	// performance cluster), 0 = scheduler default. Written on the main thread
+	// (config observer below), read by workers — hence atomic.
+	static std::atomic<int> macWorkerQos{1};
+
+	// mirror the MacWorkerQos config into the atomic and keep it current
+	// through a config observer (runtime-changeable so thermal-drift-free
+	// phased A/Bs can flip it mid-run); seeded from SetThreadCount, where
+	// configHandler is up in every binary that spawns workers
+	#ifndef UNIT_TEST
+	struct MacWorkerQosObserver {
+		void ConfigNotify(const std::string& /*key*/, const std::string& value) {
+			macWorkerQos.store(atoi(value.c_str()) != 0 ? 1 : 0, std::memory_order_relaxed);
+		}
+	};
+	static MacWorkerQosObserver macWorkerQosObserver;
+	#endif
+
+	static void SeedMacWorkerQosFromConfig() {
+	#ifndef UNIT_TEST
+		static bool registered = false;
+		if (registered || configHandler == nullptr)
+			return;
+		registered = true;
+		macWorkerQos.store(configHandler->GetInt("MacWorkerQos") != 0 ? 1 : 0, std::memory_order_relaxed);
+		configHandler->NotifyOnChange(&macWorkerQosObserver, {"MacWorkerQos"});
+	#endif
+	}
+}
+#endif
+
 #define USE_TASK_STATS_TRACKING
 
 // not in mingwlibs
@@ -59,7 +99,19 @@ struct ThreadStats {
 
 
 // external background threads which are only joined on exit
-static std::vector< spring::thread > extThreads;
+// on the fatal-error path ExitSpringProcess calls exit() from a helper thread,
+// bypassing SpringApp::Kill/ClearExtJobs; static destruction then reaches this
+// vector while entries are still joinable and destroying a joinable std::thread
+// terminates (observed SIGABRT on macOS) — detach leftovers instead
+struct ExtThreadVector : public std::vector< spring::thread > {
+	~ExtThreadVector() {
+		for (auto& t: *this) {
+			if (t.joinable())
+				t.detach();
+		}
+	}
+};
+static ExtThreadVector extThreads;
 static std::vector< std::future<void> > extFutures;
 
 static _threadlocal bool inMultiThreadedSection(false);
@@ -245,6 +297,23 @@ static void WorkerLoop(int tid, bool async)
 	Threading::SetThreadName(IntToString(tid, "worker%i"));
 	#endif
 
+	#if defined(__APPLE__)
+	// macOS has no thread affinity: a default-QoS thread may be scheduled on
+	// the efficiency cluster, and the SLOWEST worker gates every parallel-for
+	// task group (sim pathing, drawer updates). Hint sync-pool workers onto
+	// the P cluster; the async pool is true background work and stays put.
+	// Governed by the MacWorkerQos config (see SeedMacWorkerQosFromConfig).
+	int appliedQos = -1;
+	if (!async) {
+		const qos_class_t prev = qos_class_self();
+		appliedQos = ThreadPool::macWorkerQos.load(std::memory_order_relaxed);
+		if (appliedQos == 1)
+			pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+		LOG("[ThreadPool] worker%d QoS: 0x%x -> %s", tid, (unsigned)prev,
+		    appliedQos == 1 ? "USER_INITIATED" : "(unchanged)");
+	}
+	#endif
+
 	// make first worker spin a while before sleeping/waiting on the thread signal
 	// this increases the chance that at least one worker is awake when a new task
 	// is inserted, which can then take over the job of waking up sleeping workers
@@ -254,6 +323,16 @@ static void WorkerLoop(int tid, bool async)
 	const auto maxSleepTime = spring_time::fromMilliSecs(30);
 
 	while (!exitFlags[tid]) {
+		#if defined(__APPLE__)
+		// re-apply on runtime toggle (one relaxed atomic load per wake)
+		if (!async) {
+			const int want = ThreadPool::macWorkerQos.load(std::memory_order_relaxed);
+			if (want != appliedQos) {
+				pthread_set_qos_class_self_np(want == 1 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT, 0);
+				appliedQos = want;
+			}
+		}
+		#endif
 		const auto spinlockEnd = spring_now() + ourSpinTime;
 		      auto sleepTime   = spring_time::fromMicroSecs(1);
 
@@ -493,6 +572,10 @@ void SetThreadCount(int wantedNumThreads)
 	const int curNumThreads = GetNumThreads(); // includes main
 	const int wtdNumThreads = std::clamp(wantedNumThreads, 1, GetMaxThreads());
 
+	#if defined(__APPLE__)
+	SeedMacWorkerQosFromConfig();
+	#endif
+
 	constexpr const char* fmts[] = {
 		"[ThreadPool::%s][1] wanted=%d current=%d maximum=%d (init=%d)",
 		"[ThreadPool::%s][2] workers=%u",
@@ -716,7 +799,8 @@ void AddExtJob(std::future<void>&& f) {
 
 static void JoinExtThreads() {
 	for (auto& t: extThreads) {
-		t.join();
+		if (t.joinable())
+			t.join();
 	}
 
 	extThreads.clear();

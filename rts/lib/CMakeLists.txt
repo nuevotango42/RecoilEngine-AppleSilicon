@@ -49,6 +49,14 @@ ADD_SUBDIRECTORY(nowide)
 ADD_SUBDIRECTORY(headlessStubs)
 if (ENABLE_STREFLOP)
 ADD_SUBDIRECTORY(streflop)
+if (APPLE)
+	# Keep streflop objects native (non-bitcode) even when the rest of the
+	# engine builds with -flto=thin: (a) Apple ld chokes on bitcode archive
+	# members discovered late ("LTO files were loaded too late"), and (b) the
+	# sync-critical libm objects stay byte-comparable to the certified
+	# non-LTO configuration. Harmless no-op when LTO is off.
+	target_compile_options(streflop PRIVATE -fno-lto)
+endif ()
 endif ()
 
 SET(GFLAGS_BUILD_SHARED_LIBS          FALSE)
@@ -60,6 +68,13 @@ SET(GFLAGS_BUILD_TESTING              FALSE)
 SET(GFLAGS_INSTALL_HEADERS            FALSE)
 SET(GFLAGS_INSTALL_SHARED_LIBS        FALSE)
 SET(GFLAGS_INSTALL_STATIC_LIBS        FALSE)
+# As a subdirectory build, gflags defaults to namespace "gflags" only. On
+# macOS Homebrew's <gflags/gflags.h> may be picked up first via
+# /opt/homebrew/include (DevIL etc. drag it in), and that header pins
+# GFLAGS_NAMESPACE=google -- causing the DEFINE_* macros in engine code to
+# emit google::FlagRegisterer references. Build the vendored gflags with
+# both namespaces so the resulting static lib resolves either spelling.
+SET(GFLAGS_NAMESPACE "google;gflags")
 
 #Meh-meh
 if (WIN32)

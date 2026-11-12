@@ -121,6 +121,7 @@ CONFIG(int, MaxPinnedFonts).defaultValue(10).description("Maximum number of font
 
 CONFIG(std::string, name).defaultValue(UnnamedPlayerName).description("Sets your name in the game. Since this is overridden by lobbies with your lobby username when playing, it usually only comes up when viewing replays or starting the engine directly for testing purposes.");
 CONFIG(std::string, DefaultStartScript).defaultValue("").description("filename of script.txt to use when no command line parameters are specified.");
+CONFIG(std::string, WindowTitle).defaultValue("").description("Window title; \"{version}\" expands to the engine version. Empty = the engine's default title.");
 CONFIG(std::string, SplashScreenDir).defaultValue(".");
 
 
@@ -185,6 +186,10 @@ static void ConsolePrintInitialize(const std::string& configSource, bool safemod
 
 static void FlushExit()
 {
+	// Flush the log at process exit: emits the generic repeat-coalescer's final
+	// "repeated N more time(s)" rollup (so a flood's tail count survives) and
+	// flushes the open log files. Registered via atexit in the ctor; runs before
+	// the log sinks' static destructors, so the files are still open here.
 	LOG_CLEANUP();
 	std::fflush(stdout);
 }
@@ -259,8 +264,16 @@ bool SpringApp::Init()
 	Watchdog::Install();
 	Watchdog::RegisterThread(WDT_MAIN, true);
 
-	// Create Window
-	if (!InitWindow(("Recoil " + SpringVersion::GetFull()).c_str())) {
+	// Create Window. The title is configurable so a game distribution can
+	// brand the window ("{version}" expands to the engine version); empty
+	// (the default) keeps the engine's own name.
+	std::string windowTitle = configHandler->GetString("WindowTitle");
+	if (windowTitle.empty()) {
+		windowTitle = "Recoil " + SpringVersion::GetFull();
+	} else if (const size_t vpos = windowTitle.find("{version}"); vpos != std::string::npos) {
+		windowTitle.replace(vpos, sizeof("{version}") - 1, SpringVersion::GetFull());
+	}
+	if (!InitWindow(windowTitle.c_str())) {
 		SDL_Quit();
 		return false;
 	}
@@ -426,6 +439,15 @@ bool SpringApp::InitFileSystem()
  */
 bool SpringApp::InitWindow(const char* title)
 {
+	LOG("[SpringApp::%s] window title: \"%s\"", __func__, title != nullptr ? title : "");
+
+	// distribution/port builds stamp their user-facing release number here so
+	// every infolog attached to a bug report identifies the exact package
+	// (the engine version alone does not — several port releases can share an
+	// engine pin; game content identifies itself via the gametype line)
+	if (const char* portVersion = getenv("BAR_PORT_VERSION"); portVersion != nullptr && portVersion[0] != '\0')
+		LOG("[SpringApp::%s] port/package version: %s", __func__, portVersion);
+
 	// SDL will cause a creation of gpu-driver thread that will clone its name from the starting threads (= this one = mainthread)
 	Threading::SetThreadName("gpu-driver");
 
@@ -1133,6 +1155,24 @@ bool SpringApp::MainEventHandler(const SDL_Event& event)
 						mouseInput->InstallWndCallback();
 					}
 
+#if defined(__APPLE__) && !defined(HEADLESS)
+					// Re-clip the borderless-fullscreen cursor confinement to the
+					// window's NEW size. The grab applied during the windowed->
+					// borderless transition clipped to the transient (smaller) rect,
+					// leaving a ~1cm dead band at the top/right/bottom until a focus
+					// cycle. SDL_SetWindowGrab early-returns when the grab state is
+					// unchanged, so a plain re-assert would NOT re-clip — toggle it
+					// off then on to force SDL to re-confine to the current rect.
+					// Only in borderless-fullscreen; windowed resizes are never
+					// confined.
+					if (globalRendering->borderless || globalRendering->fullScreen) {
+						globalRendering->SetWindowInputGrabbing(false);
+						globalRendering->SetWindowInputGrabbing(true);
+						LOG("[SpringApp::%s][macgrab-reclip] re-confined cursor to new size wsx=%d wsy=%d",
+						    __func__, globalRendering->winSizeX, globalRendering->winSizeY);
+					}
+#endif
+
 					LOG("[SpringApp::%s][SDL_WINDOWEVENT_SIZE_CHANGED][2]\n", __func__);
 				} break;
 				case SDL_WINDOWEVENT_MAXIMIZED:
@@ -1180,7 +1220,40 @@ bool SpringApp::MainEventHandler(const SDL_Event& event)
 				case SDL_WINDOWEVENT_FOCUS_GAINED: {
 					// update keydown table
 					KeyInput::Update(keyBindings.GetFakeMetaKey());
+#if defined(__APPLE__) && !defined(HEADLESS)
+					// Re-confine the cursor when returning to a borderless-fullscreen
+					// window: FOCUS_LOST released the grab on cmd-tab, and without
+					// re-asserting it here edge-scroll toward an adjacent display
+					// would break after the first app switch. Windowed mode (neither
+					// borderless nor fullScreen) is never confined.
+					if (globalRendering->borderless || globalRendering->fullScreen)
+						globalRendering->SetWindowInputGrabbing(true);
+
+					// Also re-assert cursor visibility; see the ENTER case below.
+					SDL_SetCursor(nullptr);
+#endif
 				} break;
+#if defined(__APPLE__) && !defined(HEADLESS)
+				// The macOS system cursor can sit on top of the engine-drawn one
+				// until AppKit re-evaluates this window's cursor rects. SDL's
+				// Cocoa backend applies cursor visibility ONLY through those rects
+				// (Cocoa_ShowCursor just fires an async invalidateCursorRectsForView;
+				// the view's resetCursorRects then installs NSCursor.invisibleCursor),
+				// and AppKit re-runs resetCursorRects on key-window changes and on
+				// mouse entry — which is exactly why cmd-tabbing out and back has
+				// always "fixed" it. On first show neither has happened yet, so the
+				// hide the engine already requested is never applied.
+				//
+				// Re-calling SDL_ShowCursor(SDL_DISABLE) here would do nothing: it
+				// early-outs when the requested state already matches the current
+				// one. SDL_SetCursor(nullptr) is the documented way to force the
+				// refresh ("can be used to force the cursor redraw ... used when
+				// the SDL window gains the mouse focus"), and it re-applies whatever
+				// state the engine currently wants rather than overriding it.
+				case SDL_WINDOWEVENT_ENTER: {
+					SDL_SetCursor(nullptr);
+				} break;
+#endif
 				case SDL_WINDOWEVENT_FOCUS_LOST: {
 					Watchdog::ClearTimer(WDT_MAIN, true);
 
@@ -1233,13 +1306,45 @@ bool SpringApp::MainEventHandler(const SDL_Event& event)
 		} break;
 		case SDL_AUDIODEVICEREMOVED: {
 			LOG("[SpringApp::%s][SDL_AUDIODEVICEREMOVED][1] type=%u, which=%u, iscapture=%u", __func__, event.adevice.type, event.adevice.which, static_cast<uint32_t>(event.adevice.iscapture));
-			sound->DeviceChanged(event.adevice.which);
+			// Capture (recording) devices never back our playback stream; ignore
+			// them (virtual/loopback device churn, e.g. BlackHole on macOS). For
+			// REMOVED, event.adevice.which is a device instance id.
+			if (!event.adevice.iscapture)
+				sound->DeviceChanged(event.adevice.which, false);
 		} break;
 		case SDL_AUDIODEVICEADDED: {
 			LOG("[SpringApp::%s][SDL_AUDIODEVICEADDED][1] type=%u, which=%u, iscapture=%u", __func__, event.adevice.type, event.adevice.which, static_cast<uint32_t>(event.adevice.iscapture));
-			sound->DeviceChanged(event.adevice.which);
+			// For ADDED, event.adevice.which is a device *index*, not an instance
+			// id; DeviceChanged(_, true) never compares it to sdlDeviceID and only
+			// reopens when no output device is currently held.
+			if (!event.adevice.iscapture)
+				sound->DeviceChanged(event.adevice.which, true);
 		} break;
 		case SDL_QUIT: {
+#if defined(__APPLE__)
+			// Cmd+Q is reflexive on macOS and lives next to heavily-used RTS
+			// modifiers; SDL's app menu posts SDL_QUIT for it, and an instant
+			// exit abandons a live multiplayer match. While a game is running
+			// (and not over), require a second Cmd+Q within 3 seconds — the
+			// same guard class SC2 uses. Outside a game (lobby), quit at once.
+			//
+			// Only the PHYSICAL Cmd(+Q) chord is guarded: SDL also delivers
+			// SDL_QUIT for system-initiated termination (SIGTERM/SIGINT,
+			// logout, the window's close button), and swallowing those would
+			// make the process unkillable-by-TERM (breaks `timeout`-capped
+			// harness runs and OS shutdown).
+			const uint8_t* keyState = SDL_GetKeyboardState(nullptr);
+			const bool cmdChordDown = ((SDL_GetModState() & KMOD_GUI) != 0) && keyState[SDL_SCANCODE_Q];
+			if (cmdChordDown && game != nullptr && !game->IsGameOver()) {
+				static spring_time lastQuitEvent = spring_time(0);
+				const spring_time now = spring_now();
+				if ((now - lastQuitEvent).toSecsf() > 3.0f) {
+					lastQuitEvent = now;
+					LOG_L(L_WARNING, "Press Cmd+Q again within 3 seconds to quit the match");
+					break;
+				}
+			}
+#endif
 			gu->globalQuit = true;
 		} break;
 		case SDL_TEXTEDITING: {

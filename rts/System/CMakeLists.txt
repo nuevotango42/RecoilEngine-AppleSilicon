@@ -145,7 +145,7 @@ set(sources_engine_System_Platform_Mac
 		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Mac/MessageBox.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Mac/CrashHandler.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Mac/WindowManagerHelper.cpp"
-		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Linux/ThreadSupport.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Mac/MetalPresent.mm"
 	)
 set(sources_engine_System_Platform_Windows
 		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Win/CrashHandler.cpp"
@@ -158,6 +158,8 @@ set(sources_engine_System_Platform_Windows
 
 set(sources_engine_System_Threading_Mac
 		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Mac/Signal.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Mac/CpuTopology.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Mac/ThreadSupport.cpp"
 	)
 set(sources_engine_System_Threading_Linux
 		"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Linux/CpuTopology.cpp"
@@ -205,9 +207,15 @@ set(sources_engine_System
 ### only use the target platform related directory
 if     (APPLE)
 	make_global_var(sources_engine_System_Threading ${sources_engine_System_Threading} ${sources_engine_System_Threading_Mac})
+	# MacPresentBackend is the EGL/CAMetalLayer present backend: it needs the
+	# engine's full include env (SDL, EGL, glad, ConfigHandler) so it lives on
+	# the engine source list only, NOT in the lean platform_sources lib (which
+	# compiles the include-minimal Mac shims like MetalPresent.mm/MessageBox.cpp
+	# without -Irts/SDL/EGL). Keep it beside GlobalRendering, its former home.
 	make_global_var(sources_engine_System
 			${sources_engine_System}
 			${sources_engine_System_Platform_Mac}
+			"${CMAKE_CURRENT_SOURCE_DIR}/Platform/Mac/MacPresentBackend.mm"
 			${sources_engine_System_Threading}
 		)
 elseif (UNIX)

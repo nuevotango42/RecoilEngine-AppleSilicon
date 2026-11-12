@@ -7,6 +7,14 @@
 #include <SDL.h>
 
 #include "GlobalRendering.h"
+
+#if defined(__APPLE__) && !defined(HEADLESS)
+// macOS renders via surfaceless EGL (Zink -> KosmicKrisp -> Metal) and
+// presents manually onto a CAMetalLayer; the whole context + present
+// lifecycle lives behind this seam.
+#include "System/Platform/Mac/MacPresentBackend.h"
+#endif
+
 #include "GlobalRenderingInfo.h"
 #include "Rendering/VerticalSync.h"
 #include "Rendering/GL/StreamBuffer.h"
@@ -43,6 +51,9 @@
 
 #include "System/Misc/TracyDefs.h"
 
+CONFIG(bool, ShowRenderSizeInTitle)
+	.defaultValue(false)
+	.description("Append the TRUE render resolution (the drawable/FBO size, which is not the window size) to the window title. Test-harness aid; off for players.");
 CONFIG(bool, DebugGL).defaultValue(false).description("Enables GL debug-context and output. (see GL_ARB_debug_output)");
 CONFIG(bool, DebugGLStacktraces).defaultValue(false).description("Create a stacktrace when an OpenGL error occurs");
 CONFIG(bool, DebugGLReportGroups).defaultValue(false).description("Show OpenGL PUSH/POP groups in the GL debug");
@@ -70,7 +81,12 @@ CONFIG(bool, TeamNanoSpray).defaultValue(true).headlessValue(false);
 
 CONFIG(int, MinimizeOnFocusLoss).defaultValue(0).minimumValue(0).maximumValue(1).description("When set to 1 minimize Window if it loses key focus when in fullscreen mode.");
 
-CONFIG(bool, Fullscreen).defaultValue(true).headlessValue(false).description("Sets whether the game will run in fullscreen, as opposed to a window. For Windowed Fullscreen of Borderless Window, set this to 0, WindowBorderless to 1, and WindowPosX and WindowPosY to 0.");
+// PORT NOTE (macOS): defaultValue diverges from upstream (true) — a fresh
+// config comes up windowed. The shipped launcher also seeds windowed-1600x900
+// on first run; this makes the intent explicit at the engine level too and is
+// the safer default while fullscreen mode transitions are macOS's weakest
+// window-server path.
+CONFIG(bool, Fullscreen).defaultValue(false).headlessValue(false).description("Sets whether the game will run in fullscreen, as opposed to a window. For Windowed Fullscreen of Borderless Window, set this to 0, WindowBorderless to 1, and WindowPosX and WindowPosY to 0.");
 CONFIG(bool, WindowBorderless).defaultValue(false).description("When set and Fullscreen is 0, will put the game in Borderless Window mode, also known as Windowed Fullscreen. When using this, it is generally best to also set WindowPosX and WindowPosY to 0");
 CONFIG(bool, BlockCompositing).defaultValue(false).safemodeValue(true).description("Disables kwin compositing to fix tearing, possible fixes low FPS in windowed mode, too.");
 // setting this as default 0 for now is because if the frame were to be dropped for being late, DWMFlush will force the compositor to use the framebuffer. This can result in blocking until the framebuffer can be composited (up to 1 frame) and may not be desirable for all use cases (specifically with vsync set to off). However, only more widespread testing and investigation across various hardware/os configs would tell us what advantage DWMFlush would bring.
@@ -194,6 +210,7 @@ CR_REG_METADATA(CGlobalRendering, (
 	CR_IGNORED(supportClipSpaceControl),
 	CR_IGNORED(supportSeamlessCubeMaps),
 	CR_IGNORED(supportFragDepthLayout),
+	CR_IGNORED(supportGeometryShaderStage),
 	CR_IGNORED(haveGL4),
 	CR_IGNORED(glslMaxVaryings),
 	CR_IGNORED(glslMaxAttributes),
@@ -244,6 +261,8 @@ CGlobalRendering::CGlobalRendering()
 	, winPosY(configHandler->GetInt("WindowPosY"))
 	, winSizeX(1)
 	, winSizeY(1)
+	, winSizeXpt(1)
+	, winSizeYpt(1)
 
 	// viewport geometry
 	, viewPosX(0)
@@ -324,6 +343,7 @@ CGlobalRendering::CGlobalRendering()
 	, supportClipSpaceControl(false)
 	, supportSeamlessCubeMaps(false)
 	, supportFragDepthLayout(false)
+	, supportGeometryShaderStage(false)
 	, haveGL4(false)
 
 	, glslMaxVaryings(0)
@@ -425,9 +445,21 @@ SDL_Window* CGlobalRendering::CreateSDLWindow(const char* title) const
 	//   SDL_WINDOW_FULLSCREEN_DESKTOP for "fake" fullscreen that takes the size of the desktop;
 	//   and 0 for windowed mode.
 
+#if defined(__APPLE__) && !defined(HEADLESS)
+	// macOS: any fullscreen request (WindowBorderless, or the deprecated exclusive
+	// Fullscreen — never a display-mode capture here) is created as genuine
+	// windowed-fullscreen (FULLSCREEN_DESKTOP); SetWindowAttributes (called right
+	// after creation) re-applies the exact policy incl. the on-screen windowed
+	// clamp. The visreg fixed-size rig (SPRING_MAC_FIXED_WINDOW) is created plain
+	// windowed. Never SDL_WINDOW_FULLSCREEN (deprecated CGDisplayCapture on macOS).
+	const bool macFixedWindow_ = (getenv("SPRING_MAC_FIXED_WINDOW") != nullptr);
+	uint32_t sdlFlags  = (SDL_WINDOW_RESIZABLE);
+	         sdlFlags |= (SDL_WINDOW_FULLSCREEN_DESKTOP * ((fullScreen_ || borderless_) && !macFixedWindow_));
+#else
 	uint32_t sdlFlags  = (SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
 	         sdlFlags |= (borderless_ ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_FULLSCREEN) * fullScreen_;
 	         sdlFlags |= (SDL_WINDOW_BORDERLESS * borderless_);
+#endif
 
 	for (size_t i = 0; i < (aaLvls.size()) && (newWindow == nullptr); i++) {
 		if (i > 0 && aaLvls[i] == aaLvls[i - 1])
@@ -517,6 +549,8 @@ SDL_GLContext CGlobalRendering::CreateGLContext(const int2& minCtx)
 
 bool CGlobalRendering::CreateWindowAndContext(const char* title)
 {
+	windowTitleBase = (title != nullptr) ? title : "";
+
 	if (SDL_Init(SDL_INIT_VIDEO) == -1) {
 		LOG_L(L_FATAL, "[GR::%s] error \"%s\" initializing SDL", __func__, SDL_GetError());
 		return false;
@@ -584,11 +618,31 @@ bool CGlobalRendering::CreateWindowAndContext(const char* title)
 		WindowManagerHelper::BlockCompositing(sdlWindow);
 #endif
 
+#if defined(__APPLE__) && !defined(HEADLESS)
+	if (!MacPresent::CreateContext(sdlWindow)) {
+		handleerror(nullptr, "Failed to create EGL context on macOS", "ERROR", MBF_OK | MBF_EXCL);
+		return false;
+	}
+	glContext = (SDL_GLContext)MacPresent::GetGLContext();
+#else
 	if ((glContext = CreateGLContext(minCtx)) == nullptr)
 		return false;
+#endif
 
+#if defined(__APPLE__) && !defined(HEADLESS)
+	gladLoadGLLoader((GLADloadproc)MacPresent::GetGLLoadProc());
+#else
 	gladLoadGL();
+#endif
+#ifndef __APPLE__
 	GLX::Load(sdlWindow);
+#endif
+
+#if defined(__APPLE__) && !defined(HEADLESS) && defined(SPRING_MAC_DIAGNOSTICS)
+	// SPRING_MAC_PRESENT_TEST: flash the window red/blue via the manual Metal
+	// present path to verify presentation independently of engine rendering
+	MacPresent::DiagRunPresentTest();
+#endif
 
 	if (!CheckGLContextVersion(minCtx)) {
 		int ctxProfile = 0;
@@ -610,7 +664,11 @@ bool CGlobalRendering::CreateWindowAndContext(const char* title)
 
 
 void CGlobalRendering::MakeCurrentContext(bool clear) const {
+#if defined(__APPLE__) && !defined(HEADLESS)
+	MacPresent::MakeCurrent(clear);
+#else
 	SDL_GL_MakeCurrent(sdlWindow, clear ? nullptr : glContext);
+#endif
 }
 
 
@@ -625,14 +683,25 @@ void CGlobalRendering::DestroyWindowAndContext() {
 	SDL_DestroyWindow(sdlWindow);
 
 	#if !defined(HEADLESS)
+	#if defined(__APPLE__)
+	// On macOS, glContext holds the EGL context (set in InitGL via the Zink/
+	// KosmicKrisp bootstrap), not an SDL/native GL context. Passing it to
+	// SDL_GL_DeleteContext treats an EGL context as an SDL one and crashes on
+	// shutdown (DispatchedDeleteContext dereferences a bad pointer). Tear it
+	// down through EGL instead.
+	MacPresent::DestroyContext();
+	#else
 	if (glContext)
 		SDL_GL_DeleteContext(glContext);
+	#endif
 	#endif
 
 	sdlWindow = nullptr;
 	glContext = nullptr;
 
+#ifndef __APPLE__
 	GLX::Unload();
+#endif
 }
 
 void CGlobalRendering::KillSDL() const {
@@ -668,6 +737,7 @@ void CGlobalRendering::PostInit() {
 	UpdateTimer();
 }
 
+
 void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 {
 	spring_time pre;
@@ -679,6 +749,13 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 		// silently or verbosely clear queue at the end of every frame
 		if (clearErrors || glDebugErrors)
 			glClearErrors("GR", __func__, glDebugErrors);
+
+#if defined(__APPLE__) && !defined(HEADLESS) && defined(SPRING_MAC_DIAGNOSTICS)
+		// SPRING_FRAME_CAPTURE: headless verification capture of the default
+		// FBO; runs even when the actual present is suppressed below
+		// (allowSwapBuffers==false, e.g. an unfocused/background launch)
+		MacPresent::DiagCaptureFrame();
+#endif
 
 		if (!allowSwapBuffers && !forceSwapBuffers)
 			return;
@@ -700,6 +777,11 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 			}
 		#endif
 		
+#if defined(__APPLE__) && !defined(HEADLESS)
+		// no swapchain on the GL side (surfaceless pbuffer): present the frame
+		// manually onto the CAMetalLayer; false = EGL not up, use the SDL swap
+		if (!MacPresent::PresentFrame())
+#endif
 		SDL_GL_SwapWindow(sdlWindow);
 
 		#ifdef _WIN32
@@ -714,6 +796,26 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 	}
 	// exclude debug from SCOPED_TIMER("Misc::SwapBuffers");
 	eventHandler.DbgTimingInfo(TIMING_SWAP, pre, spring_now());
+
+	// Stall detector: draw-frame gaps beyond 150ms land in the infolog with a
+	// timestamped snapshot, so freeze/pause-blur reports match to log lines
+	// (sim catchup vs pause vs slow frame) instead of screenshots. A stall
+	// storm cannot flood the log: the generic repeat-coalescer in the log
+	// backend collapses these structurally-identical lines into periodic
+	// "repeated N more time(s)" rollups (no ad-hoc throttle needed here).
+	// Disable with SPRING_NO_STALL_LOG=1.
+	{
+		static const bool s_stallLog = (getenv("SPRING_NO_STALL_LOG") == nullptr);
+		const spring_time nowST = spring_now();
+		if (s_stallLog && lastSwapBuffersEnd.toMilliSecsi() > 0) {
+			const float gapMs = (nowST - lastSwapBuffersEnd).toMilliSecsf();
+			if (gapMs > 150.0f) {
+				static uint32_t s_stallCount = 0;
+				++s_stallCount;
+				LOG_L(L_WARNING, "[stall] draw gap %.0fms (drawFrame=%u, stalls=%u)", gapMs, drawFrame, s_stallCount);
+			}
+		}
+	}
 	globalRendering->lastSwapBuffersEnd = spring_now();
 }
 
@@ -782,6 +884,12 @@ void CGlobalRendering::CheckGLExtensions()
 	if (underExternalDebug)
 		return;
 
+	// In an OpenGL CORE profile context these ARB extensions are not advertised
+	// by name (they were folded into GL 1.3/2.0/3.0 long ago) but their
+	// functionality is guaranteed by the spec. Skip the legacy-extension check.
+	if (globalRenderingInfo.glContextIsCore)
+		return;
+
 	char extMsg[ 128] = {0};
 	char errMsg[2048] = {0};
 	char* ptr = &extMsg[0];
@@ -807,6 +915,159 @@ void CGlobalRendering::CheckGLExtensions()
 	throw unsupported_error(errMsg);
 }
 
+/**
+ * Does the geometry-shader stage actually rasterize anything?
+ *
+ * A GL >= 3.2 context is supposed to imply a working geometry stage, but that
+ * is only true if the driver's back end has one. A GL-on-Vulkan translation
+ * layer (zink) can be running on a device that does not expose
+ * VkPhysicalDeviceFeatures::geometryShader — every Metal-backed device, for
+ * instance, since Metal has no geometry stage — while the GLSL front end,
+ * which gates geometry shaders on the *context version* alone, keeps compiling
+ * and linking them. glCompileShader and glLinkProgram both report success, no
+ * GL error is raised, and draws using the program silently emit nothing.
+ *
+ * Neither a version check nor an extension check can see that: the legacy
+ * GL_ARB_geometry_shader4 string is absent on drivers that do support the core
+ * stage, and the GS limits (GL_MAX_GEOMETRY_OUTPUT_VERTICES and friends) are
+ * happily reported by drivers that cannot run one. The only reliable question
+ * is the empirical one, so ask it: run a geometry shader once, into a 1x1
+ * off-screen buffer, and look at the pixel.
+ *
+ * Callers use this to fail geometry-shader compilation outright (see
+ * LuaShaders::CompileObject). That converts a silent, invisible-geometry bug
+ * into the ordinary "shader did not compile" path that content already
+ * handles, and which typically selects an equivalent geometry-shader-free
+ * variant.
+ *
+ * Why only the geometry stage is probed and gated: the same silent failure is
+ * possible for any stage, so all of them were measured on the affected stack
+ * (2026-07-27, zink + KosmicKrisp). Tessellation and compute both genuinely
+ * execute there — the driver's claims for those are honest — and geometry was
+ * the only dead one. Gating is also only *safe* where content keeps a
+ * fallback: refusing a geometry shader makes content select its shipped no-GS
+ * path, whereas refusing tessellation or compute would simply remove features
+ * that currently work. So if another stage ever dies, add a probe for it and
+ * prefer a loud warning over a refusal unless a fallback demonstrably exists.
+ *
+ * Cost is one shader compile plus a one-pixel draw, once, at startup.
+ */
+bool CGlobalRendering::ProbeGeometryShaderStage()
+{
+#ifdef HEADLESS
+	return false;
+#else
+	if (!GLAD_GL_VERSION_3_2 || !FBO::IsSupported())
+		return false;
+
+	// The probe deliberately does the transform in the GEOMETRY stage: the
+	// vertex shader emits a degenerate position that would land outside the
+	// clip volume, so a pixel can only be written if the geometry stage really
+	// ran. (This mirrors how content that transforms in its GS behaves — it is
+	// exactly the case that fails invisibly.)
+	const char* vsSrc =
+		"#version 150 compatibility\n"
+		"void main() { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }\n";
+	const char* gsSrc =
+		"#version 150 compatibility\n"
+		"layout(points) in;\n"
+		"layout(triangle_strip, max_vertices = 4) out;\n"
+		"void main() {\n"
+		"	gl_Position = vec4(-1.0, -1.0, 0.0, 1.0); EmitVertex();\n"
+		"	gl_Position = vec4( 1.0, -1.0, 0.0, 1.0); EmitVertex();\n"
+		"	gl_Position = vec4(-1.0,  1.0, 0.0, 1.0); EmitVertex();\n"
+		"	gl_Position = vec4( 1.0,  1.0, 0.0, 1.0); EmitVertex();\n"
+		"	EndPrimitive();\n"
+		"}\n";
+	const char* fsSrc =
+		"#version 150 compatibility\n"
+		"out vec4 fragColor;\n"
+		"void main() { fragColor = vec4(1.0); }\n";
+
+	const auto compile = [](GLenum type, const char* src) -> GLuint {
+		const GLuint obj = glCreateShader(type);
+
+		if (obj == 0)
+			return 0;
+
+		glShaderSource(obj, 1, &src, nullptr);
+		glCompileShader(obj);
+
+		GLint status = GL_FALSE;
+		glGetShaderiv(obj, GL_COMPILE_STATUS, &status);
+
+		if (status == GL_TRUE)
+			return obj;
+
+		glDeleteShader(obj);
+		return 0;
+	};
+
+	const GLuint vsObj = compile(GL_VERTEX_SHADER  , vsSrc);
+	const GLuint gsObj = compile(GL_GEOMETRY_SHADER, gsSrc);
+	const GLuint fsObj = compile(GL_FRAGMENT_SHADER, fsSrc);
+
+	bool rasterized = false;
+
+	if (vsObj != 0 && gsObj != 0 && fsObj != 0) {
+		const GLuint prog = glCreateProgram();
+
+		glAttachShader(prog, vsObj);
+		glAttachShader(prog, gsObj);
+		glAttachShader(prog, fsObj);
+		glLinkProgram(prog);
+
+		GLint linked = GL_FALSE;
+		glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+
+		if (linked == GL_TRUE) {
+			GLint prevViewport[4] = {0, 0, 0, 0};
+			GLint prevProgram = 0;
+			glGetIntegerv(GL_VIEWPORT, prevViewport);
+			glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+
+			{
+				FBO fbo;
+				fbo.Bind();
+				fbo.CreateRenderBuffer(GL_COLOR_ATTACHMENT0_EXT, GL_RGBA8, 1, 1);
+
+				if (fbo.GetStatus() == GL_FRAMEBUFFER_COMPLETE_EXT) {
+					glViewport(0, 0, 1, 1);
+					glUseProgram(prog);
+
+					// one point in, one full-viewport quad out (if the stage exists)
+					GLuint vao = 0;
+					glGenVertexArrays(1, &vao);
+					glBindVertexArray(vao);
+					glDrawArrays(GL_POINTS, 0, 1);
+					glBindVertexArray(0);
+					glDeleteVertexArrays(1, &vao);
+
+					uint8_t pixel[4] = {0, 0, 0, 0};
+					glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+					rasterized = (pixel[0] > 127);
+				}
+
+				fbo.Unbind();
+			}
+
+			glUseProgram(static_cast<GLuint>(prevProgram));
+			glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+		}
+
+		glDeleteProgram(prog);
+	}
+
+	// the probe must not leave errors behind for the next caller to trip over
+	glDeleteShader(vsObj);
+	glDeleteShader(gsObj);
+	glDeleteShader(fsObj);
+	glClearErrors("GR", __func__, false);
+
+	return rasterized;
+#endif
+}
+
 void CGlobalRendering::SetGLSupportFlags()
 {
 	const std::string& glVendor = StringToLower(globalRenderingInfo.glVendor);
@@ -821,6 +1082,24 @@ void CGlobalRendering::SetGLSupportFlags()
 	#ifndef HEADLESS
 	if (!haveGLSL)
 		throw unsupported_error("OpenGL shaders not supported, aborting");
+	#endif
+
+	#if defined(__APPLE__) && !defined(HEADLESS)
+	// The macOS bundle renders through Zink -> KosmicKrisp -> Metal. If that
+	// stack fails to load, Mesa silently falls back to llvmpipe: the game
+	// LOOKS correct and runs at single-digit fps — historically the worst
+	// support-ticket class of this port. Fail loudly and actionably instead.
+	// SPRING_ALLOW_SOFTWARE_GL=1 keeps the old behavior for debugging.
+	if ((glRenderer.find("llvmpipe") != std::string::npos ||
+	     glRenderer.find("softpipe") != std::string::npos) &&
+	    getenv("SPRING_ALLOW_SOFTWARE_GL") == nullptr) {
+		throw unsupported_error(
+			"The bundled GPU driver failed to load and the game fell back to a "
+			"software renderer. This usually means the application bundle is "
+			"damaged: please re-download the game, drag it to Applications "
+			"again, and restart. If the problem persists, send us "
+			"~/Library/Application Support/Beyond-All-Reason-mac/infolog.txt");
+	}
 	#endif
 
 	haveAMD    = (  glVendor.find(   "ati ") != std::string::npos) || (  glVendor.find("amd ") != std::string::npos) ||
@@ -907,6 +1186,16 @@ void CGlobalRendering::SetGLSupportFlags()
 
 	//supportFragDepthLayout = ((globalRenderingInfo.glContextVersion.x * 10 + globalRenderingInfo.glContextVersion.y) >= 42);
 	supportFragDepthLayout = GLAD_GL_ARB_conservative_depth; //stick to the theory that reported = exist
+
+	// the one place where "reported = exist" does NOT hold, so measure it
+	supportGeometryShaderStage = ProbeGeometryShaderStage();
+
+	if (!supportGeometryShaderStage) {
+		LOG_L(L_WARNING,
+			"[GR::%s] this driver links geometry shaders but does not run them; "
+			"geometry-shader compilation will be refused so content falls back to "
+			"its non-GS paths", __func__);
+	}
 
 	//stick to the theory that reported = exist
 	//supportMSAAFrameBuffer &= ((globalRenderingInfo.glContextVersion.x * 10 + globalRenderingInfo.glContextVersion.y) >= 32);
@@ -1036,6 +1325,7 @@ void CGlobalRendering::LogVersionInfo(const char* sdlVersionStr, const char* glV
 	LOG("\tMSAA frame-buffer support : %i (%i)", supportMSAAFrameBuffer, IsExtensionSupported("GL_EXT_framebuffer_multisample"));
 	LOG("\tZ-buffer depth            : %i (-)" , supportDepthBufferBitDepth);
 	LOG("\tprimitive-restart support : %i (%i)", supportRestartPrimitive, IsExtensionSupported("GL_NV_primitive_restart"));
+	LOG("\tgeometry-shader stage     : %i (probed)", supportGeometryShaderStage);
 	LOG("\tclip-space control support: %i (%i)", supportClipSpaceControl, IsExtensionSupported("GL_ARB_clip_control"));
 	LOG("\tseamless cube-map support : %i (%i)", supportSeamlessCubeMaps, IsExtensionSupported("GL_ARB_seamless_cube_map"));
 	LOG("\tfrag-depth layout support : %i (%i)", supportFragDepthLayout, IsExtensionSupported("GL_ARB_conservative_depth"));
@@ -1199,8 +1489,40 @@ void CGlobalRendering::GetWindowPosSizeBounded(int& x, int& y, int& w, int& h) c
 	h = std::max(h, minRes.y * (1 - fullScreen)); h = std::min(h, r.h - y);
 }
 
+// The window title is the one place a human watching a test run can see what
+// was ACTUALLY rendered. It is deliberately not the window size: on Retina the
+// drawable is 2x the points, and SPRING_MAC_PERF_RENDER_SIZE decouples the two
+// entirely (a 1280x720-pt window rendering 2560x1440). Both of those have
+// already produced numbers that were compared against baselines taken at a
+// different pixel count, so surface the real value instead of inferring it.
+void CGlobalRendering::UpdateWindowTitleRenderSize()
+{
+	ApplyWindowTitle();
+}
+
 void CGlobalRendering::SetWindowTitle(const std::string& title)
 {
+	// Remember the caller's title UNDECORATED. BAR's Lua re-titles the window
+	// after load (Spring.SetWindowTitle -> here), so the suffix has to be
+	// re-applied on top of whatever the game last asked for; storing the
+	// decorated string instead would compound it on every call.
+	windowTitleBase = title;
+	ApplyWindowTitle();
+}
+
+void CGlobalRendering::ApplyWindowTitle()
+{
+	std::string title = windowTitleBase;
+
+	// winSize{X,Y} is the render target, not the window: on macOS
+	// ReadWindowPosAndSize() overwrites it with the EGL pbuffer (== drawable ==
+	// FBO) size. On Retina that is 2x the points, and SPRING_MAC_PERF_RENDER_SIZE
+	// decouples the two outright (a 1280x720-pt window rendering 2560x1440).
+	// Both have already produced numbers compared against baselines taken at a
+	// different pixel count, so show the real value rather than inferring it.
+	if (configHandler->GetBool("ShowRenderSizeInTitle") && winSizeX > 0 && winSizeY > 0)
+		title += " | render " + IntToString(winSizeX) + "x" + IntToString(winSizeY);
+
 	// SDL_SetWindowTitle deadlocks in case it's called from non-main thread (during the MT loading).
 
 	static auto SetWindowTitleImpl = [](SDL_Window* sdlWindow, const std::string& title) {
@@ -1217,9 +1539,60 @@ void CGlobalRendering::SetWindowTitle(const std::string& title)
 
 void CGlobalRendering::SetWindowAttributes(SDL_Window* window)
 {
+	// macOS fullscreen/borderless (2026-07-23 rewrite): realise both via SDL's
+	// own SDL_WINDOW_FULLSCREEN_DESKTOP and let SDL own sizing + display
+	// selection. Empirically verified with an isolated SDL 2.32.10 probe on the
+	// exact repro rig (a 2x scaled-Retina "looks like 2560x1080" ultrawide + a 1x
+	// 4608x2880 virtual display): FS_DESKTOP sizes the window to the display's
+	// POINT size (2560x1080, NOT the 5120x2160 backing), realises it on the
+	// display the window already occupies (no migration to the virtual display),
+	// and auto-hides the menu bar + Dock. The earlier belief that
+	// "SDL_GetDisplayBounds returns pixels post-startup" and that SDL oversizes
+	// fullscreen is FALSE for this SDL version (that probe returned 2560x1080
+	// points for both). The prior workarounds — hand-sizing/repositioning the
+	// window and a manual NSWindow setFrame — are what pushed the window centre
+	// onto the neighbour and produced the 2x-oversized, display-jumping frame;
+	// they are removed. HiDPI render density is applied independently via
+	// EffectiveBackingScale, so on-screen fidelity is unchanged.
+
 	// Get wanted state
 	borderless = configHandler->GetBool("WindowBorderless");
 	fullScreen = configHandler->GetBool("Fullscreen");
+
+#if defined(__APPLE__) && !defined(HEADLESS)
+	// Safety: if some prior run left the display in a captured/lowered video mode,
+	// restore the desktop mode before computing geometry. This build never
+	// captures the display (see the policy below), so normally a no-op.
+	if (!fullScreen) {
+		const int2 desktopRes_ = GetMaxWinRes();
+		MacPresent::RestoreDesktopDisplayMode(window, desktopRes_.x, desktopRes_.y);
+	}
+
+	// ── macOS window-mode policy (2026-07-23) ───────────────────────────────────
+	//  * Windowed (Fullscreen=0, WindowBorderless=0): a bordered, movable window,
+	//    sized to FIT ON the screen (clamped below — a saved size larger than the
+	//    display is overridden down).
+	//  * Borderless fullscreen (WindowBorderless=1): GENUINE windowed-fullscreen via
+	//    SDL_WINDOW_FULLSCREEN_DESKTOP, covering the CURRENT screen; the saved
+	//    resolution is irrelevant (SDL sizes it to the display).
+	//  * Exclusive/"real" fullscreen (Fullscreen=1) is a display-mode CAPTURE,
+	//    deprecated on macOS and NO LONGER SUPPORTED — it is mapped to the same
+	//    borderless fullscreen. So ANY fullscreen request => FULLSCREEN_DESKTOP,
+	//    never a capture. The old resolution-based "is this borderless really
+	//    fullscreen?" demotion is gone: WindowBorderless always means fullscreen.
+	//
+	// The visreg regression rig renders to a FIXED-SIZE bordered window and must
+	// NOT be promoted to fullscreen. It CANNOT be told apart by
+	// EGL_PLATFORM=surfaceless — the normal launcher sets that too, for the
+	// KosmicKrisp Metal present path (wrongly assuming surfaceless==offscreen
+	// silently broke the real game: it disabled fullscreen and stripped the border,
+	// giving a non-fullscreen borderless window with the menu bar overlapping). So
+	// the rig sets SPRING_MAC_FIXED_WINDOW=1 instead.
+	const bool macFixedWindow    = (getenv("SPRING_MAC_FIXED_WINDOW") != nullptr);
+	const bool macWantFullscreen = (fullScreen || borderless) && !macFixedWindow;
+	LOG("[GR::%s][macfs-rewrite-20260723] macWantFullscreen=%d fullScreen=%d borderless=%d fixedWin=%d",
+	    __func__, int(macWantFullscreen), int(fullScreen), int(borderless), int(macFixedWindow));
+#endif
 	winPosX = configHandler->GetInt("WindowPosX");
 	winPosY = configHandler->GetInt("WindowPosY");
 
@@ -1242,6 +1615,53 @@ void CGlobalRendering::SetWindowAttributes(SDL_Window* window)
 	SDL_RestoreWindow(window);
 	SDL_SetWindowMinimumSize(window, minRes.x, minRes.y);
 
+#if defined(__APPLE__) && !defined(HEADLESS)
+	if (macWantFullscreen) {
+		// GENUINE borderless fullscreen for the CURRENT display. Hand SDL the
+		// window IN PLACE (no pre-resize/reposition) and let FULLSCREEN_DESKTOP
+		// size it to the display's point size, pick the display the window already
+		// occupies, and hide the menu bar + Dock. Covers WindowBorderless and the
+		// (deprecated, remapped) exclusive-fullscreen request alike; the saved
+		// resolution is irrelevant. Pre-sizing/repositioning is what previously
+		// pushed the centre onto a neighbour and oversized the window — don't.
+		if (SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)
+			LOG("[GR::%s][4][SDL_SetWindowFullscreen] err=\"%s\"", __func__, SDL_GetError());
+		SDL_SetWindowBordered(window, SDL_FALSE);
+	} else if (macFixedWindow) {
+		// visreg regression rig: an EXACT fixed-size bordered window. Do NOT clamp
+		// to the display — it renders at a size independent of any physical screen.
+		if (SDL_SetWindowFullscreen(window, 0u) != 0)
+			LOG("[GR::%s][4][SDL_SetWindowFullscreen] err=\"%s\"", __func__, SDL_GetError());
+		SDL_SetWindowBordered(window, SDL_TRUE);
+		SDL_SetWindowPosition(window, winPosX, winPosY);
+		SDL_SetWindowSize(window, newRes.x, newRes.y);
+	} else {
+		// Normal WINDOWED mode: bordered + movable, CLAMPED to fit fully on screen.
+		// Never larger than the display's USABLE area (menu bar + Dock excluded),
+		// minus a margin for the title bar, so the whole window is visible and the
+		// cursor reaches every edge (a full-display-sized window lands with its
+		// title bar under the menu bar and its bottom off-screen). Any saved size
+		// bigger than the screen — physical-pixel resolutions, or a now-smaller
+		// display — is overridden DOWN here.
+		if (SDL_SetWindowFullscreen(window, 0u) != 0)
+			LOG("[GR::%s][4][SDL_SetWindowFullscreen] err=\"%s\"", __func__, SDL_GetError());
+		SDL_SetWindowBordered(window, SDL_TRUE);
+		int macDi = SDL_GetWindowDisplayIndex(window);
+		if (macDi < 0) macDi = 0;
+		SDL_Rect ub; SDL_GetDisplayUsableBounds(macDi, &ub);
+		constexpr int kTitleBar = 28, kMargin = 8;
+		const int maxW = std::max(minRes.x, ub.w - kMargin);
+		const int maxH = std::max(minRes.y, ub.h - kTitleBar - kMargin);
+		newRes.x = std::min(newRes.x, maxW);
+		newRes.y = std::min(newRes.y, maxH);
+		winPosX = std::clamp(winPosX, ub.x, std::max(ub.x, ub.x + ub.w - newRes.x));
+		winPosY = std::clamp(winPosY, ub.y, std::max(ub.y, ub.y + ub.h - newRes.y));
+		SDL_SetWindowSize(window, newRes.x, newRes.y);
+		SDL_SetWindowPosition(window, winPosX, winPosY);
+		LOG("[GR::%s][macwin] windowed fit: usable=<%d,%d %dx%d> -> res=<%d,%d> pos=<%d,%d>",
+		    __func__, ub.x, ub.y, ub.w, ub.h, newRes.x, newRes.y, winPosX, winPosY);
+	}
+#else
 	SDL_SetWindowPosition(window, winPosX, winPosY);
 	SDL_SetWindowSize(window, newRes.x, newRes.y);
 
@@ -1249,11 +1669,47 @@ void CGlobalRendering::SetWindowAttributes(SDL_Window* window)
 		LOG("[GR::%s][4][SDL_SetWindowFullscreen] err=\"%s\"", __func__, SDL_GetError());
 
 	SDL_SetWindowBordered(window, borderless ? SDL_FALSE : SDL_TRUE);
+#endif
 
-	if (newRes == maxRes)
+#if defined(__APPLE__) && !defined(HEADLESS)
+	// SDL_MaximizeWindow is [NSWindow zoom:] on macOS: it re-frames the
+	// window to the screen's visibleFrame — EXCLUDING the menu bar and Dock
+	// bands (measured 2513x1050 at (47,30) on a 2560x1080 desktop with a
+	// left Dock). For the desktop-sized borderless window that IS BAR's
+	// "fullscreen" this leaves dead screen bands the pointer escapes into
+	// (LEAVE event -> pointer recentre = broken edge scroll, issue class of
+	// v0.12-RC bug 1); for an exclusive-fullscreen window it shrinks the
+	// game into a sub-rect floating over the fullscreen shield (black
+	// bands). Never zoom in either mode; plain windowed keeps the native
+	// maximize behavior.
+	if ((newRes == maxRes) && !fullScreen && !borderless)
 		SDL_MaximizeWindow(window);
 
+	// No manual NSWindow reframing: SDL_WINDOW_FULLSCREEN_DESKTOP already covers
+	// the display (menu bar + Dock auto-hidden, cursor pinned at every edge) and
+	// keeps the engine's window-geometry callbacks consistent. The previous
+	// manual setFrame is what fought SDL and produced the oversized/jumping
+	// window; EnforceBorderlessFullscreenFrame is left dormant (never activated).
+#else
+	if (newRes == maxRes)
+		SDL_MaximizeWindow(window);
+#endif
+
 	WindowManagerHelper::SetWindowResizable(window, !borderless && !fullScreen);
+
+#if defined(__APPLE__) && !defined(HEADLESS)
+	// Borderless fullscreen: CONFINE the cursor to the window. Otherwise, with a
+	// second display adjacent to the fullscreen one (e.g. a monitor to the right),
+	// pushing the cursor past that edge crosses ONTO the neighbour — the engine
+	// sees the cursor leave and recentres it, which interrupts edge-scroll on that
+	// edge only (the edges with no neighbour are pinned by the OS and work). The
+	// grab is released automatically on focus loss, so cmd-tab still frees the
+	// cursor; it is re-asserted on focus regain (see SpringApp). Windowed and the
+	// visreg fixed window are never confined.
+	SetWindowInputGrabbing(macWantFullscreen);
+	LOG("[GR::%s][macgrab] cursor confinement want=%d got=%d", __func__,
+	    int(macWantFullscreen), int(GetWindowInputGrabbing()));
+#endif
 }
 
 void CGlobalRendering::ConfigNotify(const std::string& key, const std::string& value)
@@ -1550,6 +2006,8 @@ void CGlobalRendering::ReadWindowPosAndSize()
 	screenSizeY = 8;
 	winSizeX = 8;
 	winSizeY = 8;
+	winSizeXpt = 8;
+	winSizeYpt = 8;
 	winPosX = 0;
 	winPosY = 0;
 	winBorder = { 0 };
@@ -1569,6 +2027,47 @@ void CGlobalRendering::ReadWindowPosAndSize()
 		UpdateWindowBorders(sdlWindow);
 
 	SDL_GetWindowSize(sdlWindow, &winSizeX, &winSizeY);
+
+	// SDL reports the window size in points; keep that before the macOS block
+	// below replaces winSize{X,Y} with the Retina backing-pixel size. Off macOS
+	// nothing overwrites them, so the two stay equal.
+	winSizeXpt = winSizeX;
+	winSizeYpt = winSizeY;
+
+#if defined(__APPLE__) && !defined(HEADLESS)
+	{
+		// True dynamic-resolution resize: recreate the pbuffer FBO at the
+		// window's current pixel size, so winSize below binds to the NEW size
+		// and the engine renders at the new resolution (rather than scaling a
+		// fixed startup buffer). No-op if unchanged or pre-EGL-init.
+		MacPresent::ResizeIfNeeded(sdlWindow);
+
+		// Engine contract: winSize/viewSize must match the pbuffer FBO the
+		// engine actually renders into — *not* the CAMetalLayer drawableSize.
+		// They are equal by accident at full Retina (drawable == backing ==
+		// pbuffer size), but diverge under SPRING_MAC_NO_RETINA=1 (FBO at
+		// logical 1x; drawable kept at full Retina backing so CoreAnimation
+		// upscales for free). Reading the drawable here used to silently
+		// align them; with the upscale optimization it breaks viewport =
+		// 4x FBO area, so geometry ends up in the bottom-left quadrant of
+		// the FBO and the rest of the UI is clipped. Bind to the FBO size
+		// instead.
+		const int sdlW_saved = winSizeX, sdlH_saved = winSizeY;
+		int pbufW = 0, pbufH = 0;
+		MacPresent::GetDrawableSize(pbufW, pbufH);
+		if (pbufW > 1 && pbufH > 1) {
+			winSizeX = pbufW;
+			winSizeY = pbufH;
+		} else {
+			// Pre-EGL-init fallback: mirror CreateContext's pbuffer sizing
+			// so loading UI starts at the right resolution.
+			const double scale = MacPresent::EffectiveBackingScale(sdlWindow);
+			winSizeX = std::max(1, int(std::lround(double(sdlW_saved) * scale)));
+			winSizeY = std::max(1, int(std::lround(double(sdlH_saved) * scale)));
+		}
+		SDL_GetWindowPosition(sdlWindow, &winPosX, &winPosY);
+	}
+#endif
 	SDL_GetWindowPosition(sdlWindow, &winPosX, &winPosY);
 
 	//enforce >=0 https://github.com/beyond-all-reason/spring/issues/23
@@ -1589,6 +2088,22 @@ void CGlobalRendering::SaveWindowPosAndSize()
 	if (fullScreen)
 		return;
 
+#if defined(__APPLE__) && !defined(HEADLESS)
+	// Do not persist geometry from fullscreen-like states either. The
+	// desktop-sized borderless window is BAR's "fullscreen" mode, and mode
+	// transitions emit SIZE_CHANGED/MOVED with transient window geometry;
+	// saving those overwrote XResolutionWindowed/WindowPos with e.g. the
+	// zoomed visibleFrame rect (2513x1050 at 47,30), which then made the
+	// borderless mac-guard treat the next "Borderless" request as
+	// not-desktop-sized and silently border it (v0.12-RC mode-switch
+	// corruption chain). Only true windowed geometry is user state worth
+	// keeping.
+	if (borderless)
+		return;
+	if ((SDL_GetWindowFlags(sdlWindow) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)
+		return;
+#endif
+
 	// do not save if minimized
 	// note that maximized windows are automagically restored; SDL2
 	// apparently detects if the resolution is maximal and sets the
@@ -1599,8 +2114,19 @@ void CGlobalRendering::SaveWindowPosAndSize()
 	// do not notify about changes to block update loop
 	configHandler->Set("WindowPosX", winPosX, false, false);
 	configHandler->Set("WindowPosY", winPosY, false, false);
-	configHandler->Set("XResolutionWindowed", winSizeX, false, false);
-	configHandler->Set("YResolutionWindowed", winSizeY, false, false);
+
+	// Persist the logical (point) window size, not backing pixels.
+	// GetCfgWinRes feeds the saved value straight to SDL_CreateWindow, which
+	// expects logical points. On HiDPI displays (macOS Retina, Wayland/X11
+	// HiDPI) winSizeX/Y can hold the backing-pixel size; persisting that
+	// round-tripped to a 2x-too-big request each launch, then clamped to the
+	// screen as a portrait sliver. Querying SDL directly here pins the saved
+	// value to logical points regardless of how winSize is wired upstream.
+	int saveW = winSizeX, saveH = winSizeY;
+	if (sdlWindow != nullptr)
+		SDL_GetWindowSize(sdlWindow, &saveW, &saveH);
+	configHandler->Set("XResolutionWindowed", saveW, false, false);
+	configHandler->Set("YResolutionWindowed", saveH, false, false);
 }
 
 
@@ -1694,6 +2220,9 @@ void CGlobalRendering::UpdateGLGeometry()
 	UpdateViewPortGeometry();
 	UpdatePixelGeometry();
 	UpdateScreenMatrices();
+
+	// after ReadWindowPosAndSize(), so a resize (or the perf pin) is reflected
+	UpdateWindowTitleRenderSize();
 
 	LOG("[GR::%s][2] winSize=<%d,%d>", __func__, winSizeX, winSizeY);
 }

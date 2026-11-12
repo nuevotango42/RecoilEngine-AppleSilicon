@@ -61,6 +61,7 @@ public:
 
 	void CheckGLExtensions();
 	void SetGLSupportFlags();
+	static bool ProbeGeometryShaderStage();
 	void QueryVersionInfo(char (&sdlVersionStr)[64], char (&glVidMemStr)[64]);
 	void QueryGLMaxVals();
 	void LogVersionInfo(const char* sdlVersionStr, const char* glVidMemStr) const;
@@ -71,6 +72,13 @@ public:
 	void GetWindowPosSizeBounded(int& x, int& y, int& w, int& h) const;
 
 	void SetWindowTitle(const std::string& title);
+	/// Re-stamps the title with the TRUE render resolution when
+	/// ShowRenderSizeInTitle is set. Test-harness aid: the render target is not
+	/// the window size (Retina scale, and the perf pin decouples them outright),
+	/// so the only place the real number was visible was the log.
+	void UpdateWindowTitleRenderSize();
+	/// pushes windowTitleBase (+ the render-size suffix when enabled) to SDL
+	void ApplyWindowTitle();
 	void SetWindowAttributes(SDL_Window* window);
 	void UpdateWindow();
 	void UpdateTimer();
@@ -168,6 +176,20 @@ public:
 	/// the window size in pixels
 	int winSizeX;
 	int winSizeY;
+
+	/// the window size in desktop *points*. Identical to winSize{X,Y} on every
+	/// platform where a point is a pixel; on macOS winSize{X,Y} is the Retina
+	/// backing-pixel size of the render target while screenSize*, screenPos*
+	/// and winPos* come from SDL in points. Mixing the two silently corrupts
+	/// point-space arithmetic (see GetWinPosYBottomLeft).
+	int winSizeXpt;
+	int winSizeYpt;
+
+	/// window Y position converted to a BOTTOMLEFT origin, in desktop points.
+	/// Uses winSizeYpt, NOT winSizeY: on a 2x Retina display the pixel height
+	/// is twice the point height, which drove this negative (BAR's Lua UI sees
+	/// this value via Spring.GetWindowGeometry and the ViewResize callin).
+	int GetWinPosYBottomLeft() const { return screenSizeY - winSizeYpt - winPosY; }
 
 	/// the viewport position relative to the window's top-left corner
 	int viewPosX;
@@ -331,6 +353,17 @@ public:
 	bool supportFragDepthLayout;
 
 	/**
+	 * @brief whether the geometry-shader stage actually rasterizes
+	 *
+	 * Not a version or extension query: some drivers expose a GL >= 3.2
+	 * context (so the GLSL front-end happily compiles and links a geometry
+	 * shader) on top of a device that has no geometry stage at all, and then
+	 * silently draw nothing. Determined once at init by really running a
+	 * geometry shader, see ProbeGeometryShaderStage().
+	 */
+	bool supportGeometryShaderStage;
+
+	/**
 	 * Shader capabilities
 	 */
 	bool haveGL4;
@@ -414,6 +447,9 @@ private:
 	void SetMinSampleShadingRate();
 	bool SetWindowMinMaximized(bool maximize) const;
 private:
+	/// title as requested at window creation, kept so the render-resolution
+	/// suffix can be re-applied on every resize without compounding.
+	std::string windowTitleBase;
 	spring::unordered_set<std::string> glExtensions;
 	// double-buffered; results from frame N become available on frame N+1
 	std::array<uint32_t, NUM_OPENGL_TIMER_QUERIES * 2> glTimerQueries;

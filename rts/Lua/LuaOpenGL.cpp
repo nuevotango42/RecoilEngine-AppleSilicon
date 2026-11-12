@@ -2819,7 +2819,24 @@ int LuaOpenGL::Rect(lua_State* L)
 	const float y1 = luaL_checkfloat(L, 2);
 	const float x2 = luaL_checkfloat(L, 3);
 	const float y2 = luaL_checkfloat(L, 4);
-	glRectf(x1, y1, x2, y2);
+
+	// glRectf is a quad; drivers without native quad support (e.g. Zink on
+	// Metal, which lacks geometry shaders) lower it to triangles and lose the
+	// edge flags, so glPolygonMode(GL_LINE) shows the internal diagonal.
+	// Emit the outline/points directly instead — identical output on
+	// conformant GL, correct output on quad-lowering drivers.
+	GLint polyModes[2] = {GL_FILL, GL_FILL};
+	glGetIntegerv(GL_POLYGON_MODE, polyModes);
+	if (polyModes[0] != GL_FILL) {
+		glBegin((polyModes[0] == GL_LINE) ? GL_LINE_LOOP : GL_POINTS);
+		glVertex2f(x1, y1);
+		glVertex2f(x2, y1);
+		glVertex2f(x2, y2);
+		glVertex2f(x1, y2);
+		glEnd();
+	} else {
+		glRectf(x1, y1, x2, y2);
+	}
 	return 0;
 }
 
@@ -4079,6 +4096,15 @@ int LuaOpenGL::Texture(lua_State* L)
 		tex.Enable(true);
 		tex.Bind();
 	} else {
+		// failed binds keep the PREVIOUS texture bound; for lua-created ("!")
+		// names this means a stale handle is about to draw unrelated content
+		if (!imgName.empty() && imgName[0] == LuaTextures::prefix) {
+			static int warned = 0;
+			if (warned < 20) {
+				warned++;
+				LOG_L(L_WARNING, "gl.Texture: failed to bind lua texture \"%s\" (stale name?)", imgName.c_str());
+			}
+		}
 		lua_pushboolean(L, false);
 	}
 
@@ -4397,8 +4423,17 @@ int LuaOpenGL::RenderToTexture(lua_State* L)
 	const LuaTextures& textures = CLuaHandle::GetActiveTextures(L);
 	const LuaTextures::Texture* tex = textures.GetInfo(texture);
 
-	if ((tex == nullptr) || (tex->fbo == 0))
+	if ((tex == nullptr) || (tex->fbo == 0)) {
+		// a silent no-op here leaves the target texture unwritten and callers
+		// then draw stale/undefined content — surface it (bounded, not spam)
+		static int warned = 0;
+		if (warned < 20) {
+			warned++;
+			LOG_L(L_WARNING, "gl.RenderToTexture: no-op for texture \"%s\" (%s)",
+					texture.c_str(), (tex == nullptr) ? "unknown name" : "texture has no FBO");
+		}
 		return 0;
+	}
 
 	GLint currentFBO = 0;
 	if (drawMode == DRAW_WORLD_SHADOW) {
