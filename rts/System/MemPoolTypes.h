@@ -3,6 +3,7 @@
 #ifndef MEMPOOL_TYPES_H
 #define MEMPOOL_TYPES_H
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstring> // memset
@@ -12,6 +13,7 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <new>
 
 #include "System/recoil-smmalloc.h"
 
@@ -292,7 +294,24 @@ using FixedDynMemPoolT = FixedDynMemPool<sizeof(TypesMem<T...>), N, K, alignof(T
 // fixed-size version.
 template<size_t N, size_t S, size_t Alignment> struct StaticMemPool {
 public:
+#ifdef _WIN32
+	// Windows charges a process for every byte of a static array whether it is
+	// ever touched or not, and the pools are sized for the largest game the
+	// engine allows (the weapon pool alone is ~750MB). Only reserve the address
+	// range and commit the part that is in use; the range never moves, so
+	// addresses and allocation order are those of the in-place array.
+	StaticMemPool() {
+		pages = static_cast<Page*>(VirtualAlloc(nullptr, N * sizeof(Page), MEM_RESERVE, PAGE_READWRITE));
+		if (pages == nullptr)
+			throw std::bad_alloc();
+		clear();
+	}
+	~StaticMemPool() { VirtualFree(pages, 0, MEM_RELEASE); }
+#else
 	StaticMemPool() { clear(); }
+#endif
+	StaticMemPool(const StaticMemPool&) = delete;
+	StaticMemPool& operator = (const StaticMemPool&) = delete;
 
 	void* allocMem(size_t size) {
 		assert(size <= PAGE_SIZE());
@@ -306,6 +325,7 @@ public:
 			i = used_page_count++;
 			// Commit only pages actually used, rather than touching the entire
 			// fixed-capacity pool during startup or after a game reload.
+			commit(i + 1);
 			std::memset(pages[i].data(), 0, PAGE_SIZE());
 		} else {
 			i = indcs[--free_page_count];
@@ -363,7 +383,31 @@ public:
 	}
 
 private:
-	alignas(Alignment) std::array<std::array<uint8_t, S>, N> pages;
+	struct alignas(Alignment) Page: public std::array<uint8_t, S> {};
+	static_assert(sizeof(Page) == S, "page size must be a multiple of the alignment");
+
+#ifdef _WIN32
+	void commit(size_t num_pages) {
+		if (num_pages <= committed_page_count)
+			return;
+
+		// grow in steps of at least 1MB to keep the number of system calls low
+		const size_t step_pages = std::max(size_t(1), (size_t(1) << 20) / sizeof(Page));
+		const size_t want_pages = std::min(N, std::max(num_pages, committed_page_count + step_pages));
+
+		if (VirtualAlloc(pages + committed_page_count, (want_pages - committed_page_count) * sizeof(Page), MEM_COMMIT, PAGE_READWRITE) == nullptr)
+			throw std::bad_alloc();
+
+		committed_page_count = want_pages;
+	}
+
+	Page* pages = nullptr;
+	size_t committed_page_count = 0;
+#else
+	void commit(size_t) {}
+
+	std::array<Page, N> pages;
+#endif
 	std::array<size_t, N> indcs;
 
 	size_t used_page_count = 0;
