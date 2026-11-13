@@ -220,11 +220,17 @@ void log_backend_record(int level, const char* section, const char* fmt, va_list
 	// Generic near-identical coalescing. Decide under the lock but emit OUTSIDE
 	// it: a sink may re-enter the logger (e.g. FileSink logs an error on a failed
 	// fopen), and holding the mutex across the sink call would deadlock.
+	//
+	// macOS only: the lines it is there for (input diagnostics, the draw-gap
+	// warning) are written by the macOS port. On Windows and Linux every record
+	// is written as it comes, as in the release, so that a log read by a program
+	// (replay playback is checked by its checksum warnings) has every line.
 	bool emitRecord = true;
 	bool emitRollup = false;
 	int  rollupLevel = level;
 	char rollupMsg[192] = {0};
 	char rollupSection[64] = {0};
+#if defined(__APPLE__)
 	{
 		using namespace log_coalesce;
 		char sig[sizeof(Slot::sig)];
@@ -273,6 +279,7 @@ void log_backend_record(int level, const char* section, const char* fmt, va_list
 			victim->used = true;
 		}
 	}
+#endif
 
 	if (emitRollup)
 		log_formatter::emit_to_sinks(rollupLevel, rollupSection, rollupMsg);
