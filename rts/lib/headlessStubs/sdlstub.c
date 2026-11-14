@@ -145,6 +145,11 @@ extern DECLSPEC void SDLCALL SDL_SetModState(SDL_Keymod modstate) {
 extern DECLSPEC int SDLCALL SDL_PollEvent(SDL_Event* event) { return 0; }
 extern DECLSPEC int SDLCALL SDL_PushEvent(SDL_Event* event) { return 0; }
 
+// Only the input injector (InputHandler.cpp, SPRING_DBG_INJECT) asks for it, and an
+// engine without graphics gets no input. Without this stub that one call would make
+// spring-headless load the real SDL2 library.
+extern DECLSPEC Uint32 SDLCALL SDL_GetTicks(void) { return 0; }
+
 extern DECLSPEC void SDLCALL SDL_FlushEvent(Uint32 type) {}
 extern DECLSPEC void SDLCALL SDL_PumpEvents() {}
 
