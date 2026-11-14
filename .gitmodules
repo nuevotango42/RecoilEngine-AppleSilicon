@@ -3,10 +3,10 @@
 	url = https://github.com/spring/pyunitsync.git
 [submodule "tools/pr-downloader"]
 	path = tools/pr-downloader
-	url = https://github.com/ExaDev/pr-downloader
+	url = https://github.com/nuevotango42/pr-downloader.git
 [submodule "AI/Skirmish/BARb"]
 	path = AI/Skirmish/BARb
-	url = https://github.com/benbreen/CircuitAI.git
+	url = https://github.com/nuevotango42/CircuitAI.git
 	branch = macos-arm64
 [submodule "AI/Skirmish/CircuitAI"]
 	path = AI/Skirmish/CircuitAI
