@@ -345,6 +345,16 @@ extern DECLSPEC void SDL_SetWindowPosition(SDL_Window * window, int x, int y) {
 extern DECLSPEC void SDL_SetWindowSize(SDL_Window * window, int w, int h) {
 }
 
+// Asked for by code the Apple Silicon port added (window size in points, and
+// the macOS window helper). There is no window: the size is left as the caller
+// had it, which is what the real SDL does when given a window that is not one.
+// Without these two the macOS spring-headless would load the real SDL2 library.
+extern DECLSPEC void SDL_GetWindowSize(SDL_Window * window, int *w, int *h) {
+}
+
+extern DECLSPEC void SDL_SetWindowResizable(SDL_Window * window, SDL_bool resizable) {
+}
+
 
 extern DECLSPEC SDL_PowerState SDL_GetPowerInfo(int *secs, int *pct) {
 	return SDL_POWERSTATE_UNKNOWN;
