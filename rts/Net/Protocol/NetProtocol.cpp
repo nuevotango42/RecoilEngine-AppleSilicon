@@ -5,6 +5,7 @@
 #include "System/Net/LocalConnection.h"
 
 #include "NetProtocol.h"
+#include "Net/AICommandLatency.h"
 #include "Game/ClientSetup.h"
 #include "Game/GlobalUnsynced.h"
 #include "Sim/Misc/GlobalConstants.h"
@@ -17,8 +18,16 @@
 #include "System/GlobalConfig.h"
 #include "System/Log/ILog.h"
 #include "System/SafeUtil.h"
+#include "System/SpringFormat.h"
+
+#include <algorithm>
+#include <array>
+#include <deque>
+#include <unordered_map>
 
 CONFIG(int, SourcePort).defaultValue(0);
+CONFIG(bool, AICommandLatencyLog).defaultValue(false)
+	.description("Log how many sim frames after it was given each of this client's Skirmish AI orders landed (one infolog line per 1800 frames). Only logs.");
 
 
 CNetProtocol* clientNet = nullptr;
@@ -36,6 +45,8 @@ CNetProtocol::CNetProtocol() {
 
 CNetProtocol::~CNetProtocol()
 {
+	AICommandLatency::Flush();
+
 	// when the client-server connection is deleted, make sure
 	// the server cleans up its corresponding connection to the
 	// client
@@ -185,3 +196,110 @@ void CNetProtocol::ResetDemoRecorder() { SetDemoRecorder({}); }
 unsigned int CNetProtocol::GetNumWaitingServerPackets() const { return (serverConnPtr->GetPacketQueueSize()); }
 unsigned int CNetProtocol::GetNumWaitingPingPackets() const { return (serverConnPtr->GetNumQueuedPings()); }
 
+
+namespace AICommandLatency {
+	static constexpr int WINDOW_FRAMES = 1800;
+	/// lateness in frames; the last bucket holds everything later
+	static constexpr int MAX_LATE = 256;
+
+	struct Histogram {
+		std::array<uint64_t, MAX_LATE + 1> counts = {};
+		uint64_t n = 0;
+		uint64_t sum = 0;
+		int max = 0;
+
+		void Add(int late) {
+			counts[std::clamp(late, 0, MAX_LATE)] += 1;
+			n += 1;
+			sum += std::max(late, 0);
+			max = std::max(max, late);
+		}
+		int Quantile(double q) const {
+			const uint64_t want = static_cast<uint64_t>(q * n);
+			uint64_t seen = 0;
+			for (int i = 0; i <= MAX_LATE; ++i) {
+				if ((seen += counts[i]) > want)
+					return i;
+			}
+			return MAX_LATE;
+		}
+		std::string Line() const {
+			std::string hist;
+			for (int i = 0; i <= MAX_LATE; ++i) {
+				if (counts[i] == 0)
+					continue;
+				hist += spring::format("%s%d%s:%llu", hist.empty()? "": ",", i, (i == MAX_LATE)? "+": "", (unsigned long long) counts[i]);
+			}
+			return spring::format(
+				"orders=%llu mean=%.2f p50=%d p90=%d p99=%d max=%d hist=%s",
+				(unsigned long long) n, (n > 0)? (sum * 1.0 / n): 0.0, Quantile(0.5), Quantile(0.9), Quantile(0.99), max, hist.c_str()
+			);
+		}
+	};
+
+	static spring::mutex latencyMutex;
+	static int enabled = -1; // -1: config not read yet
+	/// the frames each packet still in flight was sent in, by its bytes (the
+	/// server relays an AI order packet unchanged)
+	static std::unordered_map<std::string, std::deque<int>> inFlight;
+	static Histogram window;
+	static Histogram total;
+	static int windowStart = 0;
+	static uint64_t unmatched = 0;
+
+	static bool Enabled() {
+		if (enabled < 0)
+			enabled = configHandler->GetBool("AICommandLatencyLog")? 1: 0;
+		return (enabled > 0);
+	}
+
+	static void LogWindow(int end) {
+		if (window.n > 0)
+			LOG("[AICommandLatency] frames %d-%d: %s", windowStart, end, window.Line().c_str());
+		window = {};
+	}
+
+	void Sent(const netcode::RawPacket& pkt, int frameNum) {
+		if (!Enabled())
+			return;
+
+		std::lock_guard<spring::mutex> lock(latencyMutex);
+		inFlight[std::string(reinterpret_cast<const char*>(pkt.data), pkt.length)].push_back(frameNum);
+	}
+
+	void Landed(const netcode::RawPacket& pkt, int landFrame) {
+		if (!Enabled())
+			return;
+
+		std::lock_guard<spring::mutex> lock(latencyMutex);
+		const auto it = inFlight.find(std::string(reinterpret_cast<const char*>(pkt.data), pkt.length));
+		if (it == inFlight.end()) {
+			// another client's order (a player's own Lua-given AI order is not counted)
+			unmatched += 1;
+			return;
+		}
+		const int sentFrame = it->second.front();
+		it->second.pop_front();
+		if (it->second.empty())
+			inFlight.erase(it);
+
+		while (landFrame >= windowStart + WINDOW_FRAMES) {
+			LogWindow(windowStart + WINDOW_FRAMES - 1);
+			windowStart += WINDOW_FRAMES;
+		}
+		window.Add(landFrame - sentFrame);
+		total.Add(landFrame - sentFrame);
+	}
+
+	void Flush() {
+		if (enabled <= 0)
+			return;
+
+		std::lock_guard<spring::mutex> lock(latencyMutex);
+		LogWindow(windowStart + WINDOW_FRAMES - 1);
+		size_t pending = 0;
+		for (const auto& p: inFlight)
+			pending += p.second.size();
+		LOG("[AICommandLatency] total: %s unmatched=%llu still_in_flight=%llu", total.Line().c_str(), (unsigned long long) unmatched, (unsigned long long) pending);
+	}
+}

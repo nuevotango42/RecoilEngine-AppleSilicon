@@ -22,6 +22,7 @@
 #include "Game/UI/MouseHandler.h"
 #include "Lua/LuaHandle.h"
 #include "Net/Protocol/NetProtocol.h"
+#include "Net/AICommandLatency.h"
 #include "Rendering/GlobalRendering.h"
 #include "Sim/Misc/GlobalSynced.h"
 #include "Sim/Misc/TeamHandler.h"
@@ -623,6 +624,11 @@ void CGame::ClientReadNet()
 				ASSERT_SYNCED(CSyncChecker::GetChecksum());
 				clientNet->Send(CBaseNetProtocol::Get().SendSyncResponse(gu->myPlayerNum, gs->frameNum, CSyncChecker::GetChecksum()));
 
+				// lockstep (ServerLockstep): the server reads this frame's
+				// packets and makes the next frame now; a no-op when off
+				if (gameServer != nullptr)
+					gameServer->LockstepAdvance();
+
 				// Cache the just-closed frame's checksum so Lua can read a
 				// stable value during the next sim frame via
 				// Spring.GetPrevFrameSyncChecksum(). Must run before the
@@ -796,6 +802,9 @@ void CGame::ClientReadNet()
 						pckt >> param;
 						c.PushParam(param);
 					}
+
+					// it is executed before the next sim frame
+					AICommandLatency::Landed(*packet, gs->frameNum + 1);
 
 					// command originating from SkirmishAI or LuaUnsyncedCtrl
 					selectedUnitsHandler.AINetOrder(unitID, aiTeamID, playerID, c);
