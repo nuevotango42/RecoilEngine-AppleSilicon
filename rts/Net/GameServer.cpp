@@ -74,6 +74,8 @@ CONFIG(bool, ServerLagProtection).defaultValue(true).headlessValue(false)
 	.description("Whether the server lowers the game speed below the wanted speed to keep the clients' CPU load at a comfortable level. Headless runs have nobody to keep a framerate for, so they run the simulation flat out.");
 CONFIG(float, DemoStartDelay).defaultValue(-1.0f).headlessValue(0.0f)
 	.description("Seconds of countdown before a demo starts playing; negative values use the delay of the recorded game.");
+CONFIG(int, ServerLockstep).defaultValue(0).minimumValue(0).maximumValue(GAME_SPEED)
+	.description("0: the server makes new frames on wall time (stock). N > 0: lockstep with the local client: the server makes frame F+N only once it has read everything the local client sent while simulating frame F, so an order an AI in the host's process gives in frame F always lands in frame F+N, and the game runs as fast as the host simulates. Needs a local client (not the dedicated server) and a SYNCCHECK build.");
 CONFIG(bool, AllowSpectatorJoin).defaultValue(true).dedicatedValue(false).description("allow any unauthenticated clients to join as spectator with any name, name will be prefixed with ~");
 CONFIG(bool, WhiteListAdditionalPlayers).defaultValue(true);
 CONFIG(bool, ServerRecordDemos).defaultValue(false).dedicatedValue(true);
@@ -113,6 +115,13 @@ static constexpr unsigned playerBandwidthInterval = 100;
 static constexpr unsigned gameProgressFrameInterval = GAME_SPEED * 5;
 
 static constexpr unsigned syncResponseEchoInterval = GAME_SPEED * 2;
+
+/// Lockstep: after this long without the local client finishing a frame
+/// (an AI holding the sim, a pause, a hang) the server thread reads the
+/// local client's packets again, so that nothing it sends can be stuck.
+/// Orders read that way may land in another frame than they would in a
+/// rerun, so it is logged.
+static constexpr int LOCKSTEP_STALL_SECS = 10;
 
 
 //FIXME remodularize server commands, so they get registered in word completion etc.
@@ -165,6 +174,16 @@ void CGameServer::Initialize()
 	curSpeedCtrl = configHandler->GetInt("SpeedControl");
 	lagProtection = configHandler->GetBool("ServerLagProtection");
 	demoStartDelay = configHandler->GetFloat("DemoStartDelay");
+	lockstepLead = configHandler->GetInt("ServerLockstep");
+#ifndef SYNCCHECK
+	// lockstep follows the client's per-frame sync responses
+	if (lockstepLead > 0) {
+		LOG_L(L_ERROR, "[GameServer::%s] ServerLockstep=%d needs a SYNCCHECK build; lockstep is off", __func__, lockstepLead);
+		lockstepLead = 0;
+	}
+#endif
+	if (lockstepLead > 0)
+		LOG("[GameServer::%s] lockstep on (ServerLockstep=%d): an order given in frame F lands in frame F+%d", __func__, lockstepLead, lockstepLead);
 	allowSpecJoin = configHandler->GetBool("AllowSpectatorJoin") || myGameSetup->onlyLocal; ///!!! mantis #4418
 	whiteListAdditionalPlayers = configHandler->GetBool("WhiteListAdditionalPlayers");
 	logInfoMessages = configHandler->GetBool("ServerLogInfoMessages");
@@ -1375,6 +1394,11 @@ void CGameServer::ProcessPacket(const unsigned playerNum, std::shared_ptr<const 
 			if (frameNum <= serverFrameNum && frameNum > p.lastFrameResponse)
 				p.lastFrameResponse = frameNum;
 
+			// lockstep: not lastFrameResponse, which a keyframe ack moves to
+			// the frame the client is about to simulate
+			if (a == localClientNumber && frameNum <= serverFrameNum && frameNum > lockstepLastFrame)
+				lockstepLastFrame = frameNum;
+
 			// send player <a>'s sync-response back to everybody
 			// (the only purpose of this is to allow a client to
 			// detect if it is desynced wrt. a demo-stream)
@@ -1994,16 +2018,66 @@ bool CGameServer::ValidateAICommandTeam(uint8_t aiID, int cmdID, const netcode::
 	return true;
 }
 
-void CGameServer::ServerReadNet()
+bool CGameServer::LockstepStalled()
+{
+	if (spring_gettime() - lockstepLastAdvance < spring_secs(LOCKSTEP_STALL_SECS))
+		return false;
+
+	if (!lockstepStallLogged) {
+		LOG_L(L_WARNING, "[GameServer::%s] lockstep: the local client has finished no frame in %d s (server frame %d, client frame %d); its packets are read on the server thread until it does, so orders read now may land in another frame than in a rerun", __func__, LOCKSTEP_STALL_SECS, serverFrameNum, lockstepLastFrame);
+		lockstepStallLogged = true;
+	}
+	return true;
+}
+
+void CGameServer::LockstepAdvance()
+{
+	// set once in Initialize(), before the game
+	if (lockstepLead <= 0)
+		return;
+
+	std::lock_guard<spring::recursive_mutex> scoped_lock(gameServerMutex);
+
+	if (!LockstepActive())
+		return;
+
+	lockstepLastAdvance = spring_gettime();
+	lockstepStallLogged = false;
+
+	// The local link is a FIFO and the client sent its sync response for the
+	// frame it just finished after every order it gave in that frame, and has
+	// sent nothing since. So this reads exactly that frame's packets, and the
+	// orders go out before the frames made next.
+	ServerReadNet(true);
+	// the mutex is held already
+	CreateNewFrame(true, false);
+}
+
+void CGameServer::ServerReadNet(bool lockstepAdvance)
 {
 	// handle new connections
-	HandleConnectionAttempts();
+	if (!lockstepAdvance)
+		HandleConnectionAttempts();
 
-	const float updateBandwidth = spring_tomsecs(spring_gettime() - lastBandwidthUpdate) / (float)playerBandwidthInterval;
+	// bandwidth accounting runs on the server thread's clock only
+	const float updateBandwidth = lockstepAdvance? 0.0f: spring_tomsecs(spring_gettime() - lastBandwidthUpdate) / (float)playerBandwidthInterval;
 	if (updateBandwidth >= 1.0f)
 		lastBandwidthUpdate = spring_gettime();
 
 	for (GameParticipant& player: players) {
+		// Lockstep: the local client's packets are read only by
+		// LockstepAdvance (on the client's thread, at the end of each frame),
+		// and the server thread reads everyone else's; were the server thread
+		// to read part of a frame's orders, the order the AIs' orders go out
+		// in would depend on timing. The bandwidth limits, which delay or drop
+		// packets on wall time, do not apply to it.
+		const bool lockstepClient = (LockstepActive() && &player == &players[localClientNumber]);
+
+		if (lockstepAdvance && !lockstepClient)
+			continue;
+		if (!lockstepAdvance && lockstepClient && !LockstepStalled())
+			continue;
+
 		std::shared_ptr<netcode::CConnection>& playerLink = player.clientLink;
 		std::shared_ptr<const RawPacket> packet;
 
@@ -2072,13 +2146,13 @@ void CGameServer::ServerReadNet()
 			int numPktsDropped = 0;
 			int peekAheadIndex = 0;
 
-			const bool bwLimitWasReached = (globalConfig.linkIncomingPeakBandwidth > 0 && bandwidthUsage > globalConfig.linkIncomingPeakBandwidth);
+			const bool bwLimitWasReached = (!lockstepClient && globalConfig.linkIncomingPeakBandwidth > 0 && bandwidthUsage > globalConfig.linkIncomingPeakBandwidth);
 
 			if (updateBandwidth >= 1.0f && globalConfig.linkIncomingSustainedBandwidth > 0)
 				bandwidthUsage = std::max(0, bandwidthUsage - std::max(1, int(globalConfig.linkIncomingSustainedBandwidth / (1000.0f / (playerBandwidthInterval * updateBandwidth)))));
 
-			bool bwLimitIsReached = (globalConfig.linkIncomingPeakBandwidth > 0 && bandwidthUsage > globalConfig.linkIncomingPeakBandwidth);
-			bool forcedDropPacket = (globalConfig.linkIncomingMaxWaitingPackets > 0 && (globalConfig.linkIncomingPeakBandwidth <= 0 || bwLimitWasReached));
+			bool bwLimitIsReached = (!lockstepClient && globalConfig.linkIncomingPeakBandwidth > 0 && bandwidthUsage > globalConfig.linkIncomingPeakBandwidth);
+			bool forcedDropPacket = (!lockstepClient && globalConfig.linkIncomingMaxWaitingPackets > 0 && (globalConfig.linkIncomingPeakBandwidth <= 0 || bwLimitWasReached));
 
 			std::shared_ptr<netcode::CConnection> aiLink = aiLinkData.link;
 			std::shared_ptr<const RawPacket> aiPacket;
@@ -2112,7 +2186,7 @@ void CGameServer::ServerReadNet()
 				if (globalConfig.linkIncomingPeakBandwidth > 0 && droppablePacket) {
 					bandwidthUsage += std::max((unsigned)linkMinPacketSize, aiPacket->length);
 
-					if (!bwLimitIsReached)
+					if (!bwLimitIsReached && !lockstepClient)
 						bwLimitIsReached = (bandwidthUsage > globalConfig.linkIncomingPeakBandwidth);
 				}
 			}
@@ -2242,6 +2316,7 @@ void CGameServer::StartGame(bool forced)
 	assert(!gameHasStarted);
 	gameHasStarted = true;
 	startTime = gameTime;
+	lockstepLastAdvance = spring_gettime();
 
 	if (!canReconnect && !allowSpecJoin)
 		packetCache.clear(); // free memory
@@ -2667,7 +2742,11 @@ void CGameServer::CreateNewFrame(bool fromServerThread, bool fixedFrameTime)
 		);
 	}
 
-	if (!fixedFrameTime) {
+	if (!fixedFrameTime && LockstepActive()) {
+		// lockstep: exactly the frames up to the local client's last finished
+		// frame plus the lead; the clock and the speed settings play no part
+		numNewFrames = std::max(0, lockstepLastFrame + lockstepLead - serverFrameNum);
+	} else if (!fixedFrameTime) {
 		spring_time currentTick = spring_gettime();
 		spring_time timeElapsed = currentTick - lastNewFrameTick;
 

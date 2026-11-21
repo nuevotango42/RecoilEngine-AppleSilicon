@@ -88,6 +88,13 @@ public:
 	void PostLoad(int serverFrameNum);
 
 	void CreateNewFrame(bool fromServerThread, bool fixedFrameTime);
+	/**
+	 * @brief Lockstep (ServerLockstep > 0): called by the local client right
+	 * after it sent the sync response of the frame it just simulated. Reads
+	 * everything the local client sent in that frame, then makes the frames
+	 * the lockstep lead allows. Does nothing when lockstep is off.
+	 */
+	void LockstepAdvance();
 
 	void SetGamePausable(const bool arg);
 	void SetReloading(const bool arg) { reloadingServer = arg; }
@@ -163,7 +170,12 @@ private:
 	void CheckSync();
 	void HandleConnectionAttempts();
 	bool ValidateAICommandTeam(uint8_t aiID, int cmdID, const netcode::RawPacket& packet, const GameParticipant& player);
-	void ServerReadNet();
+	/// lockstepAdvance: called from LockstepAdvance(), on the client's thread
+	void ServerReadNet(bool lockstepAdvance = false);
+	/// Lockstep is on and applies now: frames follow the local client, not the clock.
+	bool LockstepActive() const { return (lockstepLead > 0 && demoReader == nullptr && HasLocalClient() && gameHasStarted); }
+	/// The local client has not finished a frame for a long time (see LOCKSTEP_STALL_SECS).
+	bool LockstepStalled();
 
 	void LagProtection();
 
@@ -252,6 +264,15 @@ private:
 	bool lagProtection = true;
 	float demoStartDelay = -1.0f;
 	int loopSleepTime = 0;
+
+	/// ServerLockstep: 0 off; N > 0 makes frame F+N only after reading the
+	/// local client's sync response for frame F, so orders it sends while
+	/// simulating frame F land in frame F+N.
+	int lockstepLead = 0;
+	/// The last frame the local client sent a sync response for.
+	int lockstepLastFrame = -1;
+	spring_time lockstepLastAdvance = spring_notime;
+	bool lockstepStallLogged = false;
 
 
 	int serverFrameNum = -1;
