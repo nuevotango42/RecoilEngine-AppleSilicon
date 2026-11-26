@@ -316,6 +316,12 @@ void CGameServer::PostLoad(int newServerFrameNum)
 	for (GameParticipant& p: players) {
 		p.lastFrameResponse = newServerFrameNum;
 	}
+
+	// lockstep: the loaded game's client stands at the saved frame. Without this the
+	// server would wait for a frame -1 + lead it is long past and never make a new one.
+	lockstepLastFrame = newServerFrameNum;
+	lockstepLastAdvance = spring_gettime();
+	lockstepStallLogged = false;
 }
 
 
