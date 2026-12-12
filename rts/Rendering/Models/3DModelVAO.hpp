@@ -48,7 +48,7 @@ public:
 public:
 	explicit S3DModelVAO();
 
-	uint32_t GetVertOffset() const { return static_cast<uint32_t>(vertData.size()); }
+	uint32_t GetVertOffset() const { return static_cast<uint32_t>(NumVerts()); }
 
 	void ProcessVertices(const S3DModel* model);
 	void ProcessIndicies(S3DModel* model);
@@ -130,6 +130,22 @@ private:
 	size_t indxUploadIndex = 0;
 	size_t vertUploadSize = 0;
 	size_t indxUploadSize = 0;
+
+#ifdef HEADLESS
+	// Nothing is drawn, so the shared vertex and index arrays (and the buffer
+	// objects they are copied to, which are plain memory without a GPU) would
+	// be two unused copies of every loaded model. Pieces keep their own
+	// geometry; here only the element counts are tracked so that models and
+	// pieces get the offsets they would have in the shared arrays.
+	size_t numVerts = 0;
+	size_t numIndcs = 0;
+
+	size_t NumVerts() const { return numVerts; }
+	size_t NumIndcs() const { return numIndcs; }
+#else
+	size_t NumVerts() const { return vertData.size(); }
+	size_t NumIndcs() const { return indxData.size(); }
+#endif
 
 	std::vector<SVertexData> vertData;
 	std::vector<uint32_t   > indxData;

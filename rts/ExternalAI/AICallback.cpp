@@ -51,6 +51,7 @@
 #include "System/EventHandler.h"
 #include "System/Log/ILog.h"
 #include "Net/Protocol/NetProtocol.h"
+#include "Net/AICommandLatency.h"
 #include "System/FileSystem/FileHandler.h"
 #include "System/FileSystem/DataDirsAccess.h"
 #include "System/FileSystem/FileSystem.h"
@@ -366,7 +367,9 @@ int CAICallback::GiveOrder(int unitId, Command* c)
 	if (unit->team != team)
 		return -5;
 
-	clientNet->Send(CBaseNetProtocol::Get().SendAICommand(gu->myPlayerNum, skirmishAIHandler.GetCurrentAIID(), team, unitId, c->GetID(false), c->GetID(true), c->GetTimeOut(), c->GetOpts(), c->GetNumParams(), c->GetParams()));
+	const CBaseNetProtocol::PacketType pkt = CBaseNetProtocol::Get().SendAICommand(gu->myPlayerNum, skirmishAIHandler.GetCurrentAIID(), team, unitId, c->GetID(false), c->GetID(true), c->GetTimeOut(), c->GetOpts(), c->GetNumParams(), c->GetParams());
+	AICommandLatency::Sent(*pkt, gs->frameNum);
+	clientNet->Send(pkt);
 	return 0;
 }
 

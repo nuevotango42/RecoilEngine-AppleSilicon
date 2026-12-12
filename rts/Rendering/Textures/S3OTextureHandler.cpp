@@ -96,16 +96,21 @@ void CS3OTextureHandler::Reload()
 void CS3OTextureHandler::PreloadTexture(S3DModel* model, bool invertAxis, bool invertAlpha)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#ifndef HEADLESS
 	auto lock = CModelsLock::GetScopedLock();
 
 	LoadAndCacheTexture(model, 0, invertAxis, invertAlpha, true);
 	LoadAndCacheTexture(model, 1, invertAxis,       false, true); // never invert alpha for tex2
+#endif
 }
 
 
 void CS3OTextureHandler::LoadTexture(S3DModel* model)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#ifdef HEADLESS
+	model->textureType = 0;
+#else
 	auto lock = CModelsLock::GetScopedLock();
 
 	const unsigned int tex1ID = LoadAndCacheTexture(model, 0, false, false, false);
@@ -120,6 +125,7 @@ void CS3OTextureHandler::LoadTexture(S3DModel* model)
 	} else {
 		model->textureType = texTableIter->second;
 	}
+#endif
 }
 
 unsigned int CS3OTextureHandler::LoadAndCacheTexture(
@@ -225,4 +231,3 @@ unsigned int CS3OTextureHandler::InsertTextureMat(const S3DModel* model)
 
 	return texMat.num;
 }
-

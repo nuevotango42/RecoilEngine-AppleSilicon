@@ -74,7 +74,9 @@ SET(GFLAGS_INSTALL_STATIC_LIBS        FALSE)
 # GFLAGS_NAMESPACE=google -- causing the DEFINE_* macros in engine code to
 # emit google::FlagRegisterer references. Build the vendored gflags with
 # both namespaces so the resulting static lib resolves either spelling.
-SET(GFLAGS_NAMESPACE "google;gflags")
+if (APPLE)
+	SET(GFLAGS_NAMESPACE "google;gflags")
+endif ()
 
 #Meh-meh
 if (WIN32)

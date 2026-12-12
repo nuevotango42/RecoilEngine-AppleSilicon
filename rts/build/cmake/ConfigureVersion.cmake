@@ -35,6 +35,10 @@ fetch_spring_version(${SOURCE_ROOT} SPRING_ENGINE)
 # "[0-9]*" matches release tags and excludes the engine-macos-arm64-* release
 # tags, and --abbrev=0 strips the "-N-g<sha>" suffix. An explicit PINNED_VERSION
 # file at the source root still overrides, so a branch may pin a different value.
+#
+# macOS only. This source also builds the Windows and Linux training engines,
+# which keep the git-describe name: it is how a build there is told from the
+# stock engine of the same release, and from a build of an older commit.
 set(_spring_version_pinned FALSE)
 if    (EXISTS "${SOURCE_ROOT}/PINNED_VERSION")
 	get_version_from_file(SPRING_ENGINE_PINNED "${SOURCE_ROOT}/PINNED_VERSION")
@@ -44,7 +48,7 @@ if    (EXISTS "${SOURCE_ROOT}/PINNED_VERSION")
 		set(_spring_version_pinned TRUE)
 	endif ()
 endif ()
-if    (NOT _spring_version_pinned)
+if    (APPLE AND NOT _spring_version_pinned)
 	git_util_describe(SPRING_ENGINE_NEAREST_TAG "${SOURCE_ROOT}" "[0-9]*" --abbrev=0)
 	if    (SPRING_ENGINE_NEAREST_TAG)
 		message(STATUS "Engine version auto-derived from nearest release tag: ${SPRING_ENGINE_NEAREST_TAG} (git-describe was \"${SPRING_ENGINE_VERSION}\")")

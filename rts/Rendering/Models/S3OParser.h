@@ -3,6 +3,8 @@
 #ifndef S3O_PARSER_H
 #define S3O_PARSER_H
 
+#include <deque>
+
 #include "3DModelPiece.hpp"
 #include "IModelParser.h"
 
@@ -67,7 +69,7 @@ private:
 	SS3OPiece* LoadPiece(S3DModel*, SS3OPiece*, std::vector<uint8_t>& buf, int offset);
 
 private:
-	std::vector<SS3OPiece> piecePool;
+	std::deque<SS3OPiece> piecePool;
 	spring::mutex poolMutex;
 
 	unsigned int numPoolPieces = 0;

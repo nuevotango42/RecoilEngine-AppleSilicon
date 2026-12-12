@@ -4346,11 +4346,14 @@ int LuaUnsyncedCtrl::ForceTesselationUpdate(lua_State* L)
 		return 1;
 	}
 
+#ifndef HEADLESS
+	// headless builds have no mesh to tessellate; answer as the default (ROAM) drawer does
 	CRoamMeshDrawer* roamMeshDrawer = dynamic_cast<CRoamMeshDrawer*>(smfDrawer->GetMeshDrawer());
 	if (roamMeshDrawer == nullptr) {
 		lua_pushboolean(L, false);
 		return 1;
 	}
+#endif
 
 	CRoamMeshDrawer::ForceNextTesselation(
 		luaL_optboolean(L, 1, true ),

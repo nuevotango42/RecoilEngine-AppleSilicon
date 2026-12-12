@@ -804,6 +804,8 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 	// backend collapses these structurally-identical lines into periodic
 	// "repeated N more time(s)" rollups (no ad-hoc throttle needed here).
 	// Disable with SPRING_NO_STALL_LOG=1.
+	// macOS only, like the coalescer it relies on (System/Log/Backend.cpp).
+#if defined(__APPLE__)
 	{
 		static const bool s_stallLog = (getenv("SPRING_NO_STALL_LOG") == nullptr);
 		const spring_time nowST = spring_now();
@@ -816,6 +818,7 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 			}
 		}
 	}
+#endif
 	globalRendering->lastSwapBuffersEnd = spring_now();
 }
 

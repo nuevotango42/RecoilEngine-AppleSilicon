@@ -39,6 +39,7 @@
 #include "System/FileSystem/FileHandler.h"
 #include "System/FileSystem/VFSModes.h"
 #include "System/Config/ConfigHandler.h"
+#include "System/Exceptions.h"
 #include "System/StringUtil.h"
 #include "System/Threading/SpringThreading.h"
 
@@ -49,6 +50,14 @@ CONFIG(bool, LuaSocketEnabled)
 	.description("Enable LuaSocket support, allows Lua widgets to make TCP/UDP connections")
 	.readOnly(true)
 ;
+
+#ifdef HEADLESS
+CONFIG(std::string, HeadlessLuaUI)
+	.defaultValue("")
+	.description("Optional raw LuaUI entry point for isolated headless training. Empty loads the game's normal UI.")
+	.readOnly(true)
+;
+#endif
 
 
 CLuaUI* luaUI = nullptr;
@@ -89,14 +98,25 @@ CLuaUI::CLuaUI()
 
 	const bool luaSocketEnabled = configHandler->GetBool("LuaSocketEnabled");
 
-	const std::string mode = (CLuaHandle::GetDevMode()) ? SPRING_VFS_RAW_FIRST : SPRING_VFS_MOD;
-	const std::string file = (CFileHandler::FileExists("luaui.lua", mode) ? "luaui.lua": "LuaUI/main.lua");
+	std::string mode = (CLuaHandle::GetDevMode()) ? SPRING_VFS_RAW_FIRST : SPRING_VFS_MOD;
+	std::string file = (CFileHandler::FileExists("luaui.lua", mode) ? "luaui.lua": "LuaUI/main.lua");
+#ifdef HEADLESS
+	const std::string trainingUI = configHandler->GetString("HeadlessLuaUI");
+	if (!trainingUI.empty()) {
+		file = trainingUI;
+		mode = SPRING_VFS_RAW;
+	}
+#endif
 	std::string code = LoadFile(file, mode);
 
 	LOG("LuaUI Entry Point: \"%s\"", file.c_str());
 	LOG("LuaSocket Support: %s", (luaSocketEnabled? "enabled": "disabled"));
 
 	if (code.empty()) {
+#ifdef HEADLESS
+		if (!trainingUI.empty())
+			throw content_error("Could not load HeadlessLuaUI entry point: " + file);
+#endif
 		KillLua();
 		return;
 	}

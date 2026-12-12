@@ -72,7 +72,11 @@ CSMFGroundDrawer::CSMFGroundDrawer(CSMFReadMap* rm)
 	drawerMode = (configHandler->GetInt("ROAM") != 0)? SMF_MESHDRAWER_ROAM: SMF_MESHDRAWER_BASIC;
 	groundDetail = configHandler->GetInt("GroundDetail");
 
+#ifdef HEADLESS
+	groundTextures = new CBaseGroundTextures();
+#else
 	groundTextures = new CSMFGroundTextures(smfMap);
+#endif
 	meshDrawer = SwitchMeshDrawer(drawerMode);
 
 	smfRenderStates = { nullptr };
@@ -124,8 +128,10 @@ CSMFGroundDrawer::CSMFGroundDrawer(CSMFReadMap* rm)
 CSMFGroundDrawer::~CSMFGroundDrawer()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#ifndef HEADLESS
 	// remember which ROAM-mode was enabled (if any)
 	configHandler->Set("ROAM", (dynamic_cast<CRoamMeshDrawer*>(meshDrawer) != nullptr)? 1: 0);
+#endif
 
 	smfRenderStates[RENDER_STATE_SSP]->Kill(); ISMFRenderState::FreeInstance(smfRenderStates[RENDER_STATE_SSP]);
 	smfRenderStates[RENDER_STATE_LUA]->Kill(); ISMFRenderState::FreeInstance(smfRenderStates[RENDER_STATE_LUA]);
@@ -141,6 +147,18 @@ CSMFGroundDrawer::~CSMFGroundDrawer()
 
 
 
+#ifdef HEADLESS
+namespace {
+	class CNullMeshDrawer: public IMeshDrawer
+	{
+	public:
+		void Update() override {}
+		void DrawMesh(const DrawPass::e& drawPass) override {}
+		void DrawBorderMesh(const DrawPass::e& drawPass) override {}
+	};
+}
+#endif
+
 IMeshDrawer* CSMFGroundDrawer::SwitchMeshDrawer(int wantedMode)
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -154,6 +172,15 @@ IMeshDrawer* CSMFGroundDrawer::SwitchMeshDrawer(int wantedMode)
 		return meshDrawer;
 
 	spring::SafeDelete(meshDrawer);
+
+#ifdef HEADLESS
+	// The terrain is never drawn, so neither mesh is needed. The ROAM drawer
+	// alone holds two pools of 2M triangle nodes and a tessellated patch grid
+	// per pass (~280MB) that nothing but its own draw calls would read.
+	drawerMode = wantedMode;
+	meshDrawer = new CNullMeshDrawer();
+	return meshDrawer;
+#endif
 
 	switch ((drawerMode = wantedMode)) {
 		case SMF_MESHDRAWER_LEGACY: {

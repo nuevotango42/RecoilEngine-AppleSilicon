@@ -3,6 +3,7 @@
 #pragma once
 
 #include <vector>
+#include <deque>
 #include <cstdint>
 
 #include "3DModelPiece.hpp"
@@ -33,7 +34,7 @@ private:
 	GLTFPiece* AllocRootEmptyPiece(S3DModel* model, const Transform& parentTransform, const fastgltf::Asset& asset, size_t sceneIndex);
 	GLTFPiece* LoadPiece(S3DModel* model, GLTFPiece* parentPiece, const fastgltf::Asset& asset, size_t nodeIndex);
 
-	std::vector<GLTFPiece> piecePool;
+	std::deque<GLTFPiece> piecePool;
 	spring::mutex poolMutex;
 
 	uint32_t numPoolPieces = 0;

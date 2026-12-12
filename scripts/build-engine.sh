@@ -14,6 +14,15 @@
 #   --with-perf      adds the m7 perf gate to the visreg run (~+4 min)
 #                    standalone: scripts/visreg.sh --perf
 # Env equivalents: WITH_SYNCTEST=1 WITH_VISREG=1 WITH_PERF=1.
+#
+# Further env:
+#   ENGINE_HEADLESS_ONLY=1  build only spring-headless (the engine without
+#                    graphics, for replay playback and AI training): not spring,
+#                    pr-downloader or the base content. The sync gates below
+#                    (gcc dbl-64 swap, libm parity) run all the same. Combine
+#                    with AI_TYPES=NONE to leave the Skirmish AIs out as well.
+#   ENGINE_JOBS=N    compiler processes (default: one per CPU core; each needs
+#                    up to 1 GB of memory)
 set -euo pipefail
 
 WITH_SYNCTEST="${WITH_SYNCTEST:-0}"
@@ -138,11 +147,16 @@ if [ "${AI_TYPES:-NATIVE}" != "NONE" ]; then
 fi
 
 NINJA_TARGETS=(spring spring-headless pr-downloader_cli basecontent)
+ENGINE_BINARIES=(spring spring-headless)
+if [ "${ENGINE_HEADLESS_ONLY:-0}" = 1 ]; then
+  NINJA_TARGETS=(spring-headless)
+  ENGINE_BINARIES=(spring-headless)
+fi
 if [ "${AI_TYPES:-NATIVE}" != "NONE" ]; then
   # Zero-K uses CircuitAI difficulty profiles; BARb and NullAI remain available too.
   NINJA_TARGETS+=("AI/Interfaces/C/all" "AI/Skirmish/CircuitAI/all" "AI/Skirmish/BARb/all" "AI/Skirmish/NullAI/all")
 fi
-ninja -C "$BUILD" -j"$(sysctl -n hw.ncpu)" "${NINJA_TARGETS[@]}"
+ninja -C "$BUILD" -j"${ENGINE_JOBS:-$(sysctl -n hw.ncpu)}" "${NINJA_TARGETS[@]}"
 if [ "${AI_TYPES:-NATIVE}" != "NONE" ]; then
   restore_circuitai_patch
   trap - EXIT
@@ -183,7 +197,7 @@ else
   LANE=submodule
   REF="$BAR/testkit/libm-refs/double-fn-vm26.txt"
   "$BAR/scripts/gcc-dbl64-swap.sh" "$BUILD"
-  for tgt in spring spring-headless; do
+  for tgt in "${ENGINE_BINARIES[@]}"; do
     (cd "$BUILD" && eval "$(ninja -t commands "$tgt" | tail -1)")
   done
 fi
@@ -238,14 +252,19 @@ mkdir -p "$BUILD/LuaUI"
 cp "$SRC/cont/LuaUI/ctrlpanel.txt" "$BUILD/LuaUI/ctrlpanel.txt"
 
 echo "=== artifact verification ==="
-for b in spring spring-headless; do
+for b in "${ENGINE_BINARIES[@]}"; do
   test -f "$BUILD/$b" || { echo "FATAL: $b missing"; exit 1; }
   file "$BUILD/$b" | grep -q arm64 || { echo "FATAL: $b not arm64"; exit 1; }
 done
-file "$BUILD/tools/pr-downloader/src/pr-downloader"
-echo "--- spring links:"
-otool -L "$BUILD/spring" | head -25
-ls "$BUILD"/*.sdz 2>/dev/null || ls "$BUILD"/base/*.sdz 2>/dev/null || find "$BUILD" -name "*.sdz" | head
+if [ "${ENGINE_HEADLESS_ONLY:-0}" = 1 ]; then
+  echo "--- spring-headless links:"
+  otool -L "$BUILD/spring-headless" | head -25
+else
+  file "$BUILD/tools/pr-downloader/src/pr-downloader"
+  echo "--- spring links:"
+  otool -L "$BUILD/spring" | head -25
+  ls "$BUILD"/*.sdz 2>/dev/null || ls "$BUILD"/base/*.sdz 2>/dev/null || find "$BUILD" -name "*.sdz" | head
+fi
 echo "ENGINE_BUILD_OK"
 
 # ---- opt-in test stages (see header) ------------------------------------------

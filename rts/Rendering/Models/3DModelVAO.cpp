@@ -55,8 +55,10 @@ void S3DModelVAO::DisableAttribs() const
 S3DModelVAO::S3DModelVAO()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
+#ifndef HEADLESS
 	vertData.reserve(VERT_SIZE0);
 	indxData.reserve(INDX_SIZE0);
+#endif
 
 	vertVBO = VBO{ GL_ARRAY_BUFFER        , false };
 	indxVBO = VBO{ GL_ELEMENT_ARRAY_BUFFER, false };
@@ -79,14 +81,49 @@ void S3DModelVAO::ProcessVertices(const S3DModel* model)
 	if (const auto* root = model->GetRootPiece(); root->vertIndex != ~0u)
 		return;
 
-	uint32_t vertIndex = static_cast<uint32_t>(vertData.size());
+	uint32_t vertIndex = static_cast<uint32_t>(NumVerts());
 	for (auto* modelPiece : model->pieceObjects) {
 		modelPiece->vertIndex = vertIndex;
 		const auto& modelPieceVerts = modelPiece->GetVerticesVec();
 		vertIndex += modelPieceVerts.size();
+#ifdef HEADLESS
+		numVerts += modelPieceVerts.size();
+#else
 		vertData.insert(vertData.end(), modelPieceVerts.begin(), modelPieceVerts.end()); //append
+#endif
 	}
 }
+
+#ifdef HEADLESS
+void S3DModelVAO::ProcessIndicies(S3DModel* model)
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	assert(model);
+	if (model->indxStart != ~0u)
+		return;
+
+	// same bookkeeping as below, without storing the indices
+	model->indxStart = static_cast<uint32_t>(numIndcs);
+
+	for (auto* modelPiece : model->pieceObjects) {
+		modelPiece->indxStart = static_cast<uint32_t>(numIndcs);
+		modelPiece->indxCount = 0;
+
+		if (!modelPiece->HasGeometryData())
+			continue;
+
+		modelPiece->indxCount = static_cast<uint32_t>(modelPiece->GetIndicesVec().size());
+		numIndcs += modelPiece->indxCount;
+	}
+
+	model->indxCount = static_cast<uint32_t>(numIndcs - model->indxStart);
+
+	for (const auto* modelPiece : model->pieceObjects) {
+		if (modelPiece->HasGeometryData())
+			numIndcs += modelPiece->GetShatterIndicesVec().size();
+	}
+}
+#else
 
 void S3DModelVAO::ProcessIndicies(S3DModel* model)
 {
@@ -138,6 +175,8 @@ void S3DModelVAO::ProcessIndicies(S3DModel* model)
 	}
 }
 
+#endif
+
 void S3DModelVAO::CreateVAO()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -159,6 +198,17 @@ void S3DModelVAO::CreateVAO()
 	instVBO.Unbind();
 }
 
+#ifdef HEADLESS
+void S3DModelVAO::UploadVBOs()
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	vertUploadIndex = vertUploadSize = numVerts;
+	indxUploadIndex = indxUploadSize = numIndcs;
+
+	if (vao.GetIdRaw() == 0)
+		CreateVAO();
+}
+#else
 void S3DModelVAO::UploadVBOs()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
@@ -201,6 +251,7 @@ void S3DModelVAO::UploadVBOs()
 		indxUploadIndex = 0;
 	}
 }
+#endif
 
 void S3DModelVAO::Init()
 {

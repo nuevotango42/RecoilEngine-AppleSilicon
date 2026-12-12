@@ -38,8 +38,11 @@ endif()
 find_package_static(DevIL REQUIRED)
 # DevIL's CMake module sets IL_INCLUDE_DIR to the directory containing il.h (e.g. /include/IL)
 # but code uses #include <IL/il.h>, so we need the parent directory
-get_filename_component(_IL_PARENT_DIR "${IL_INCLUDE_DIR}" DIRECTORY)
-include_directories(${_IL_PARENT_DIR})
+# (macOS only: elsewhere the include path is as the release builds have it)
+if    (APPLE)
+	get_filename_component(_IL_PARENT_DIR "${IL_INCLUDE_DIR}" DIRECTORY)
+	include_directories(${_IL_PARENT_DIR})
+endif (APPLE)
 
 ### Assemble common include dirs
 include_directories(BEFORE lib)
@@ -150,7 +153,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/lib/assimp/include) #FIXME: hack
 # path, where a transitively-installed Homebrew simdjson.h can shadow our
 # vendored, version-matched copy and break the build (newer simdjson trips an
 # AppleClang macro collision). Prepend so <simdjson.h> always resolves here.
-include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/lib/simdjson/include)
+if    (APPLE)
+	include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/lib/simdjson/include)
+endif (APPLE)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/lib/fastgltf/include)
 
 ### Add headers for generated project files (e.g. Code::Blocks)

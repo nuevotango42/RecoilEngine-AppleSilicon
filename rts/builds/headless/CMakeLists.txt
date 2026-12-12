@@ -90,6 +90,14 @@ if(APPLE)
 	target_link_libraries(engine-headless ${engineCommonLibraries})
 endif()
 
+# macOS ld keeps every library named on the link line as a load-time dependency,
+# used or not (GNU ld with --as-needed and the Windows linker drop unused ones).
+# engineSim names SDL2, which the headless build replaces with headlessStubs:
+# without this spring-headless would not start on a Mac that has no SDL2.
+if(APPLE)
+	target_link_options(engine-headless PRIVATE "LINKER:-dead_strip_dylibs")
+endif()
+
 # Export symbols for plugin access (replaces CMP0065 OLD behavior)
 set_target_properties(engine-headless PROPERTIES ENABLE_EXPORTS TRUE)
 

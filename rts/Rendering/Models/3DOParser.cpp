@@ -345,16 +345,14 @@ S3DOPiece* C3DOParser::AllocPiece()
 	RECOIL_DETAILED_TRACY_ZONE;
 	std::lock_guard<spring::mutex> lock(poolMutex);
 
-	// lazily reserve pool here instead of during Init
-	// this way games using only one model-type do not
-	// cause redundant allocation
-	if (piecePool.empty())
-		piecePool.resize(MAX_MODEL_OBJECTS * AVG_MODEL_PIECES);
-
-	if (numPoolPieces >= piecePool.size()) {
+	if (numPoolPieces >= MAX_MODEL_OBJECTS * AVG_MODEL_PIECES) {
 		throw std::bad_alloc();
 		return nullptr;
 	}
+
+	// deque growth preserves pointers stored in models and parent/child links.
+	if (numPoolPieces == piecePool.size())
+		piecePool.emplace_back();
 
 	return &piecePool[numPoolPieces++];
 }
@@ -514,4 +512,3 @@ void S3DOPiece::SetMinMaxExtends()
 		maxs = float3::max(maxs, vp);
 	}
 }
-

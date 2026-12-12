@@ -4,6 +4,7 @@
 #define SPRING_3DOPARSER_H
 
 #include <vector>
+#include <deque>
 #include <string>
 
 #include "3DModelPiece.hpp"
@@ -145,7 +146,7 @@ private:
 
 private:
 	spring::unordered_set<std::string> teamTextures;
-	std::vector<S3DOPiece> piecePool;
+	std::deque<S3DOPiece> piecePool;
 	spring::mutex poolMutex;
 
 	unsigned int numPoolPieces = 0;

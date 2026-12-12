@@ -145,6 +145,11 @@ extern DECLSPEC void SDLCALL SDL_SetModState(SDL_Keymod modstate) {
 extern DECLSPEC int SDLCALL SDL_PollEvent(SDL_Event* event) { return 0; }
 extern DECLSPEC int SDLCALL SDL_PushEvent(SDL_Event* event) { return 0; }
 
+// Only the input injector (InputHandler.cpp, SPRING_DBG_INJECT) asks for it, and an
+// engine without graphics gets no input. Without this stub that one call would make
+// spring-headless load the real SDL2 library.
+extern DECLSPEC Uint32 SDLCALL SDL_GetTicks(void) { return 0; }
+
 extern DECLSPEC void SDLCALL SDL_FlushEvent(Uint32 type) {}
 extern DECLSPEC void SDLCALL SDL_PumpEvents() {}
 
@@ -338,6 +343,16 @@ extern DECLSPEC void SDL_SetWindowPosition(SDL_Window * window, int x, int y) {
 }
 
 extern DECLSPEC void SDL_SetWindowSize(SDL_Window * window, int w, int h) {
+}
+
+// Asked for by code the Apple Silicon port added (window size in points, and
+// the macOS window helper). There is no window: the size is left as the caller
+// had it, which is what the real SDL does when given a window that is not one.
+// Without these two the macOS spring-headless would load the real SDL2 library.
+extern DECLSPEC void SDL_GetWindowSize(SDL_Window * window, int *w, int *h) {
+}
+
+extern DECLSPEC void SDL_SetWindowResizable(SDL_Window * window, SDL_bool resizable) {
 }
 
 

@@ -1,3 +1,5 @@
+/* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
+
 #include "System/MemPoolTypes.h"
 #include "System/Log/ILog.h"
 
@@ -18,6 +20,45 @@ struct TestData
 };
 
 constexpr size_t TEST_ALLOCATOR_SIZE = 1024;
+
+TEST_CASE("static pool zeroes new and recycled pages across clear", "[mempool]")
+{
+	using Pool = StaticMemPool<4, 64, 16>;
+	alignas(Pool) std::array<unsigned char, sizeof(Pool)> storage;
+	storage.fill(0xa5);
+	auto* pool = new (storage.data()) Pool;
+
+	auto zeroPage = [](void* ptr) {
+		const auto* bytes = static_cast<const unsigned char*>(ptr);
+		return std::all_of(bytes, bytes + Pool::PAGE_SIZE(), [](auto byte) { return byte == 0; });
+	};
+
+	std::array<void*, 4> pointers;
+	for (auto& pointer: pointers) {
+		pointer = pool->allocMem(1);
+		CHECK(reinterpret_cast<uintptr_t>(pointer) % 16 == 0);
+		CHECK(zeroPage(pointer));
+		std::memset(pointer, 0x7b, Pool::PAGE_SIZE());
+	}
+	CHECK_FALSE(pool->can_alloc());
+
+	pool->freeMem(pointers[1]);
+	pool->freeMem(pointers[3]);
+	CHECK(pool->allocMem(64) == pointers[3]);
+	CHECK(zeroPage(pointers[3]));
+	CHECK(pool->allocMem(64) == pointers[1]);
+	CHECK(zeroPage(pointers[1]));
+
+	// Clearing resets allocation order and invalidates every old allocation.
+	pool->clear();
+	CHECK(pool->alloc_size() == 0);
+	CHECK(pool->freed_size() == 0);
+	for (auto* pointer: pointers) {
+		CHECK(pool->allocMem(64) == pointer);
+		CHECK(zeroPage(pointer));
+	}
+	pool->~Pool();
+}
 
 template <typename T>
 	struct AllocFixture {
