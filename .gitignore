@@ -182,3 +182,7 @@ compile_commands.json
 # macOS port: local build dependencies and packaged app output
 /deps
 /release-artifacts
+/.i-understand-git-submodules.txt
+
+# macOS Finder metadata, written into any directory it browses
+.DS_Store

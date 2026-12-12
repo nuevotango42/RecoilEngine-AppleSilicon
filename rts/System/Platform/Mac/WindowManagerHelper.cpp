@@ -27,4 +27,22 @@ void SetWindowResizable(SDL_Window* window, bool resizable)
 	SDL_SetWindowResizable(window, resizable ? SDL_TRUE : SDL_FALSE);
 }
 
+
+void LowerWindow(SDL_Window* window)
+{
+	//FIXME implement?
+}
+
+
+void SetNoInitialFocus(SDL_Window* window)
+{
+	//FIXME implement?
+}
+
+
+void DisableWindowGhosting()
+{
+	// no ghost windows on macOS
+}
+
 }; // namespace WindowManagerHelper
